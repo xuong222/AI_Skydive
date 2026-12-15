@@ -169,6 +169,13 @@ class WireSink(Executor):
             return ExecResult(
                 cmd, error=(reply or {}).get("error") or "no acknowledgement"
             )
+        # status omitted: ok true still means the command finished (older clients).
+        # succeeded is the only explicit outcome that finishes the step.
+        # accepted / unverified were delivered, but the action is not done and
+        # its side effects are not recorded.
+        status = reply.get("status")
+        if status in ("accepted", "unverified"):
+            return ExecResult(cmd, error=status)
         if cmd.verb in MUTATING:
             s.acted.append((s.clock.now(), cmd.verb, cmd.raw))
         if cmd.verb == "scroll":  # "again" / "a little more" repeat it (instant.py)
