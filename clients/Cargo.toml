@@ -5,7 +5,7 @@
 # fixed with its checksum in Cargo.lock. Build with `--locked`.
 [workspace]
 resolver = "3"
-members = ["core", "windows", "linux"]
+members = ["core", "windows", "linux", "win-fixture"]
 
 [workspace.package]
 version = "0.1.0"

@@ -1,0 +1,25 @@
+[package]
+name = "freefall-win-fixture"
+description = "Unpackaged Win32 fixture window for UI Automation and Drive checks"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "freefall-fixture"
+path = "src/main.rs"
+
+# A window and its own controls. No Graphics.Capture feature and no
+# KeyboardAndMouse feature, so this binary does not link capture or SendInput.
+[target.'cfg(windows)'.dependencies]
+windows = { workspace = true, features = [
+  "Win32_Foundation",
+  "Win32_Graphics_Gdi",
+  "Win32_System_Com",
+  "Win32_System_LibraryLoader",
+  "Win32_UI_Accessibility",
+  "Win32_UI_HiDpi",
+  "Win32_UI_WindowsAndMessaging",
+] }
