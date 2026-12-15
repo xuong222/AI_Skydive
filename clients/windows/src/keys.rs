@@ -802,7 +802,8 @@ fn on_hook(kind: UserEventKind) {
             let busy = st.busy || inner.posting.load(std::sync::atomic::Ordering::SeqCst) || !st.held.is_empty();
             let event = UserEvent { kind, tag: 0, t: st.started.elapsed().as_secs_f64() };
             let snapshot = st.held.clone();
-            match observe_stop(&mut st.arbiter, &mut st.held, event, busy) {
+            let state = &mut *st;
+            match observe_stop(&mut state.arbiter, &mut state.held, event, busy) {
                 None => None,
                 Some(stop) => Some((stop, snapshot)),
             }
@@ -923,7 +924,8 @@ mod win {
     }
 
     pub(super) fn layout_vk(c: char) -> Result<u16, String> {
-        let encoded: Vec<u16> = c.encode_utf16().collect();
+        let mut buf = [0u16; 2];
+        let encoded = c.encode_utf16(&mut buf);
         if encoded.len() != 1 {
             return Err(format!("key {c:?} needs the target's keyboard layout"));
         }
@@ -972,7 +974,7 @@ mod win {
         }
     }
 
-    struct Hooks {
+    pub(super) struct Hooks {
         keyboard: HHOOK,
         mouse: HHOOK,
     }
@@ -1220,7 +1222,10 @@ mod tests {
         let stop = observe_stop(&mut arbiter, &mut held, esc(0.4), false).unwrap();
         assert_eq!(stop.kind, StopKind::Escape);
         assert!(held.is_empty());
-        assert_eq!(stop.released, vec!["button:right".into(), "button:left".into(), "shift".into()]);
+        assert_eq!(
+            stop.released,
+            vec!["button:right".to_string(), "button:left".to_string(), "shift".to_string()]
+        );
         assert_eq!(
             stop.records,
             vec![
