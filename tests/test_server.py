@@ -269,6 +269,32 @@ def test_region_freshness():
     s.tasks.close()
 
 
+async def _wait_session_file(directory, port):
+    from pathlib import Path
+
+    path = Path(directory) / f"session-{port}.json"
+    for _ in range(100):
+        if path.is_file():
+            data = json.loads(path.read_text(encoding="utf-8"))
+            assert data == {"host": "127.0.0.1", "port": port, "token": data["token"]}
+            assert isinstance(data["token"], str) and len(data["token"]) >= 32 and " " not in data["token"]
+            return data
+        await asyncio.sleep(0.02)
+    raise AssertionError(f"session endpoint was not published at {path}")
+
+
+def test_serve_refuses_non_loopback_hosts(monkeypatch):
+    from freefall import server
+
+    def fail(*args, **kwargs):
+        raise AssertionError("listen must not be called")
+
+    monkeypatch.setattr(server, "listen", fail)
+    for host in ("0.0.0.0", "localhost", "::1", ""):
+        with pytest.raises(ValueError, match="127.0.0.1"):
+            asyncio.run(server.serve(host, 8765, Config()))
+
+
 def test_brain_rejects_browser_origins_and_bad_handshakes(monkeypatch):
     from pathlib import Path
     from websockets.asyncio.client import connect
@@ -276,32 +302,60 @@ def test_brain_rejects_browser_origins_and_bad_handshakes(monkeypatch):
     from websockets.exceptions import InvalidStatus, ConnectionClosedError
     from freefall import server
 
+    issued = "ab" * 32
+    monkeypatch.setenv("FREEFALL_SESSION_TOKEN", issued)
+
     async def run():
         ready = asyncio.get_running_loop().create_future()
+        bound = {}
 
         @asynccontextmanager
         async def capture_port(*args, **kwargs):
             async with listen(*args, **kwargs) as listener:
-                ready.set_result(listener.sockets[0].getsockname()[1])
+                bound["addr"] = listener.sockets[0].getsockname()
+                ready.set_result(bound["addr"][1])
                 yield listener
 
         monkeypatch.setattr(server, "listen", capture_port)
         monkeypatch.setattr(server, "socket_path", lambda port: Path(directory) / "test.sock")
         task = asyncio.create_task(server.serve("127.0.0.1", 0, Config()))
+        port = None
         try:
-            uri = f"ws://127.0.0.1:{await asyncio.wait_for(ready, 5)}/v1/session"
+            port = await asyncio.wait_for(ready, 5)
+            assert bound["addr"][0] == "127.0.0.1"
+            endpoint = await _wait_session_file(directory, port)
+            assert endpoint["token"] == issued
+            bare = f"ws://127.0.0.1:{port}/v1/session"
+            with pytest.raises(InvalidStatus) as missing:
+                await connect(bare, proxy=None)
+            assert missing.value.response.status_code == 401
+            assert issued.encode() not in bytes(missing.value.response.body)
+            with pytest.raises(InvalidStatus) as wrong:
+                await connect(bare + "?token=not-the-session-token", proxy=None)
+            assert wrong.value.response.status_code == 401
+            assert issued.encode() not in bytes(wrong.value.response.body)
+            authed = bare + "?token=" + issued
             with pytest.raises(InvalidStatus) as error:
-                await connect(uri, origin="https://example.invalid", proxy=None)
+                await connect(authed, origin="https://example.invalid", proxy=None)
             assert error.value.response.status_code == 403
             for bad in (b"{}", '{"type":"session.create","data":null}', "[" * 2000):
-                async with connect(uri, proxy=None) as ws:
+                async with connect(authed, proxy=None) as ws:
                     await ws.send(bad)
                     with pytest.raises(ConnectionClosedError):
                         await ws.recv()
                     assert ws.close_code == 1008
+            async with connect(
+                bare, additional_headers={"Authorization": "Bearer " + issued}, proxy=None
+            ) as ws:
+                await ws.send(b"{}")
+                with pytest.raises(ConnectionClosedError):
+                    await ws.recv()
+                assert ws.close_code == 1008
         finally:
             task.cancel()
             await asyncio.gather(task, return_exceptions=True)
+            if port is not None:
+                assert not (Path(directory) / f"session-{port}.json").exists()
 
     with socket_dir() as directory:
         asyncio.run(run())

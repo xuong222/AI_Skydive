@@ -11,7 +11,7 @@ from contextlib import aclosing
 from pathlib import Path
 
 from . import __version__
-from .config import Config, ConfigError, load_config, split_spec
+from .config import DEFAULT_KEY_ENVS, Config, ConfigError, load_config, split_spec
 
 DEFAULT_PING_MODELS = {
     "openai": "openai:gpt-6-luna",
@@ -19,6 +19,13 @@ DEFAULT_PING_MODELS = {
     "gemini": "gemini:gemini-3.1-flash-lite",
     "openrouter": "openrouter:google/gemini-3.1-flash-lite",
 }
+
+
+def default_ping_models() -> dict[str, str]:
+    """Ping targets. DeepSeek's id is the vision table's current entry."""
+    from .providers.deepseek import current_vision_model
+
+    return {**DEFAULT_PING_MODELS, "deepseek": f"deepseek:{current_vision_model()}"}
 
 
 # --------------------------------------------------------------------- helpers
@@ -201,7 +208,7 @@ async def _local_servers(cfg: Config, transport=None) -> list[tuple[str, str]]:
 
 
 KEY_ENV_FOR = {"openai": "OPENAI_API_KEY", "anthropic": "ANTHROPIC_API_KEY", "gemini": "GEMINI_API_KEY",
-               "openrouter": "OPENROUTER_API_KEY"}
+               "openrouter": "OPENROUTER_API_KEY", "deepseek": DEFAULT_KEY_ENVS["deepseek"][0]}
 
 # Freefall.app: provider names in Settings -> brain vendor. Keys live in the
 # login Keychain (service ai.freefall.app, account = env var name) and reach
@@ -317,7 +324,7 @@ def doctor_fixes(perms: list[tuple[str, str, str]], key_vendors: set[str], local
                      "freefall run --provider fake:demo --text hi")
     elif not _vendor_has_key(cfg, cfg.provider):
         env = KEY_ENV_FOR.get(vendor, f"the {vendor} key")
-        alt = next((DEFAULT_PING_MODELS[v] for v in DEFAULT_PING_MODELS if v in key_vendors), None)
+        alt = next((spec for name, spec in default_ping_models().items() if name in key_vendors), None)
         hint = f", or use a model you have a key for: --provider {alt}" if alt else ""
         fixes.append(f"The configured model {cfg.provider} needs {env}, which is not set. "
                      f"Set {env} in your environment{hint}.")
@@ -409,7 +416,7 @@ def cmd_doctor(args) -> int:
     except Exception as exc:
         print(f"\nDisplays: error {exc}")
     print("\nProvider keys (env var names only, values never printed):")
-    for vendor in ("openai", "anthropic", "gemini", "openrouter", "openai-compatible", "typesafe", "deepgram"):
+    for vendor in ("openai", "anthropic", "gemini", "openrouter", "deepseek", "openai-compatible", "typesafe", "deepgram"):
         src = cfg.api_key_source(vendor)
         status = f"found in ${src}" if src else "missing (" + " | ".join(cfg.key_envs.get(vendor, [])) + ")"
         print(f"  {vendor:<18} {status}")
@@ -426,7 +433,7 @@ def cmd_doctor(args) -> int:
     print("Brain on 127.0.0.1:8765: " + ("running" if brain_up else f"not running ({how})"))
     if args.ping:
         print("\nPing (tiny text request, a fraction of a cent each):")
-        specs = args.ping_spec or [s for v, s in DEFAULT_PING_MODELS.items() if cfg.api_key(v)]
+        specs = args.ping_spec or [s for v, s in default_ping_models().items() if cfg.api_key(v)]
         for spec in specs:
             print(f"  {spec:<40} {asyncio.run(_ping(spec, cfg))}")
     point_line, point_fix = pointer_check(cfg)
@@ -901,6 +908,9 @@ def exit_with_app(stdin=None) -> None:
 def cmd_serve(args):
     from .server import serve
 
+    if args.host != "127.0.0.1":
+        print("error: freefall serve listens only on 127.0.0.1", file=sys.stderr)
+        return 2
     cfg = _config_from_args(args)
     if getattr(args, "runs_dir", None):
         cfg.log_sessions = True
@@ -921,6 +931,9 @@ def cmd_serve(args):
           f"(provider={cfg.provider} decider={cfg.decider})", flush=True)
     try:
         asyncio.run(serve(args.host, args.port, cfg))
+    except ValueError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 2
     except OSError as exc:
         # 48 on macOS, 98 on Linux; Windows sockets report WSAEADDRINUSE (10048).
         if exc.errno in (errno.EADDRINUSE, getattr(errno, "WSAEADDRINUSE", None)):

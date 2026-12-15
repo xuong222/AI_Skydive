@@ -16,6 +16,7 @@ import struct
 import sys
 import tempfile
 from pathlib import Path
+from urllib.parse import parse_qs, urlsplit
 
 from websockets.asyncio.server import serve as listen
 from websockets.exceptions import ConnectionClosed, InvalidMessage, InvalidUpgrade
@@ -41,14 +42,85 @@ def socket_path(port):
     return directory / f"control-{port}.sock"
 
 
+def _same_token(presented: str | None, expected: str) -> bool:
+    if not isinstance(presented, str):
+        return False
+    got = presented.encode()
+    want = expected.encode()
+    return len(got) == len(want) and hmac.compare_digest(got, want)
+
+
+def session_request(path: str, headers) -> tuple[str, str | None]:
+    """Path without the query, and the session token from the query or a Bearer header.
+
+    The two sources must agree when both are present. A mismatch presents no token.
+    """
+    parts = urlsplit(path)
+    presented = None
+    if parts.query:
+        values = parse_qs(parts.query, keep_blank_values=False).get("token") or []
+        if values and isinstance(values[0], str):
+            presented = values[0]
+    auth = headers.get("Authorization") if headers is not None else None
+    if isinstance(auth, str) and auth.lower().startswith("bearer "):
+        header_token = auth[7:].strip()
+        if presented is not None and not _same_token(presented, header_token):
+            presented = None
+        elif presented is None:
+            presented = header_token
+    return parts.path, presented
+
+
+def session_endpoint_file(directory: Path, port: int) -> Path:
+    """Where `serve` publishes the per-run session token. The token is not logged."""
+    return Path(directory) / f"session-{port}.json"
+
+
+def _session_token() -> str:
+    raw = os.environ.get("FREEFALL_SESSION_TOKEN", "")
+    if not raw:
+        return secrets.token_hex(32)
+    if len(raw) < 32 or not raw.isascii() or not raw.isprintable() or any(c.isspace() for c in raw):
+        raise ValueError("FREEFALL_SESSION_TOKEN must be 32 or more printable ASCII characters with no spaces")
+    return raw
+
+
+def _require_bind_host(host: str) -> None:
+    if host != "127.0.0.1":
+        raise ValueError("freefall serve listens only on 127.0.0.1")
+
+
+def _write_session_file(directory: Path, port: int, token: str) -> Path:
+    path = session_endpoint_file(directory, port)
+    tmp = None
+    try:
+        fd, name = tempfile.mkstemp(dir=str(directory), prefix=path.name + ".", suffix=".tmp")
+        tmp = Path(name)
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(json.dumps({"host": "127.0.0.1", "port": port, "token": token}))
+        os.replace(tmp, path)
+    except BaseException:
+        if tmp is not None:
+            tmp.unlink(missing_ok=True)
+        raise
+    return path
+
+
 class Hub:
-    def __init__(self, cfg):
+    def __init__(self, cfg, *, session_token: str | None = None):
         self.cfg = cfg
         self.sessions = set()
+        # None only for in-process tests that never open a listening socket.
+        # `serve` always sets a token, and a connection without it is not a session.
+        self.session_token = session_token
 
     async def websocket(self, ws):
-        if ws.request.path != "/v1/session":
+        path, presented = session_request(ws.request.path, ws.request.headers)
+        if path != "/v1/session":
             await ws.close(1008, "expected /v1/session")
+            return
+        if self.session_token is not None and not _same_token(presented, self.session_token):
+            await ws.close(1008, "unauthorized")
             return
         s = Session(self.cfg, ws)
         try:
@@ -177,13 +249,44 @@ def ws_logger() -> logging.Logger:
     return log
 
 
+def _reject_session(connection, request, token: str):
+    """Refuse the WebSocket handshake unless this is `/v1/session` with the run token.
+
+    A 401 here means the client never gets a session. The library still checks
+    `Origin` after this returns None, so a browser origin stays 403.
+    """
+    path, presented = session_request(request.path, request.headers)
+    if path != "/v1/session":
+        return connection.respond(404, "expected /v1/session\n")
+    if not _same_token(presented, token):
+        return connection.respond(401, "unauthorized\n")
+    return None
+
+
 async def serve(host, port, cfg):
-    hub = Hub(cfg)
+    _require_bind_host(host)
+    token = _session_token()
+    hub = Hub(cfg, session_token=token)
     path = socket_path(port)
-    async with listen(hub.websocket, host, port, max_size=8 << 20, origins=[None], logger=ws_logger()):
-        if sys.platform == "win32":
-            control = await _start_windows_control(hub, path)
-        else:
-            control = await asyncio.start_unix_server(hub.control, path)
-        async with control:
-            await asyncio.Future()
+
+    def process_request(connection, request):
+        return _reject_session(connection, request, token)
+
+    async with listen(
+        hub.websocket, host, port, max_size=8 << 20, origins=[None], logger=ws_logger(), process_request=process_request
+    ) as listener:
+        bound = listener.sockets[0].getsockname()
+        bound_host = bound[0]
+        if bound_host != "127.0.0.1":
+            raise RuntimeError("freefall serve refused to listen: bound address is not 127.0.0.1")
+        session_path = _write_session_file(path.parent, bound[1], token)
+        print(f"session token file: {session_path} (token is not printed)", flush=True)
+        try:
+            if sys.platform == "win32":
+                control = await _start_windows_control(hub, path)
+            else:
+                control = await asyncio.start_unix_server(hub.control, path)
+            async with control:
+                await asyncio.Future()
+        finally:
+            session_path.unlink(missing_ok=True)
