@@ -68,8 +68,9 @@ pub trait Accessibility {
 pub trait Input {
     /// `input_backend` in session.create.
     fn name(&self) -> &'static str;
-    /// Post events. Background mode delivers to `target` only (no pointer
-    /// takeover); drive mode posts system input. Returns `observed.via`.
+    /// Post drive-mode events. The session does not call this in background
+    /// mode: those actions go through [`Accessibility::act`], and an `act`
+    /// failure is not retried here. Returns `observed.via`.
     fn post(&mut self, events: &[PlannedEvent], mode: Mode, target: Option<TargetBinding>) -> Result<&'static str, String>;
 }
 

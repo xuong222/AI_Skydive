@@ -136,11 +136,26 @@ fn private_background_demo_with_the_real_brain_stays_on_the_target() {
     let t = WsTransport::connect(&b.url, Duration::from_secs(5)).unwrap();
     let mut c = Client::new(cfg, t, backends);
     c.start(Duration::from_secs(5)).unwrap();
-    run_demo(&mut c);
-    assert!(c.results.iter().all(|r| r.ok), "{:?}", c.results);
-    let posted = h.posted.borrow();
-    assert!(!posted.is_empty(), "background input went to the fake target");
-    assert!(posted.iter().all(|(m, _)| *m == Mode::Background));
+    c.capture_once().unwrap();
+    c.send_text("show me a dry run").unwrap();
+    let deadline = Instant::now() + Duration::from_secs(20);
+    let mut last = Instant::now();
+    while Instant::now() < deadline {
+        if let Some(BrainEvent::TaskUpdated(t)) = c.pump(Duration::from_millis(100)).unwrap()
+            && matches!(t.state.as_str(), "done" | "stopped")
+        {
+            break;
+        }
+        if last.elapsed() > Duration::from_millis(500) {
+            c.capture_once().unwrap();
+            last = Instant::now();
+        }
+    }
+    assert!(h.posted.borrow().is_empty(), "background does not call Input::post");
     assert!(h.ax_reads.borrow().iter().all(|r| *r == APP));
-    assert!(!c.log.iter().any(|l| l.starts_with("brain error")), "{:?}", c.log);
+    assert!(
+        c.results.iter().any(|r| r.error.as_deref().is_some_and(|e| e.contains("through accessibility"))),
+        "a pointer command in background fails closed: {:?}",
+        c.results
+    );
 }

@@ -308,6 +308,12 @@ impl<T: Transport> Client<T> {
             let planned: Vec<String> = events.iter().map(ToString::to_string).collect();
             return Ok(json!({ "via": "dry-run", "planned": planned }));
         }
+        // Element lines already returned through Accessibility::act. Anything
+        // else in background would be pointer or keyboard input, which is not
+        // attempted and not retried through Input::post.
+        if self.cfg.mode == Mode::Background {
+            return Err("bad_command: background acts only through accessibility".into());
+        }
         let via = self.b.input.post(&events, self.cfg.mode, target)?;
         Ok(json!({ "via": via }))
     }

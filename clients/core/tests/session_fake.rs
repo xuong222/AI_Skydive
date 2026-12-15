@@ -143,14 +143,20 @@ fn private_background_session_acts_on_the_target_without_the_pointer() {
     assert_eq!(r[1]["observed"]["via"], json!("ax-insert"));
     assert_eq!(r[2]["error"], json!("element_disabled"));
     assert_eq!(r[3]["error"], json!("stale_target"));
-    assert_eq!(r[4]["observed"]["via"], json!("pid-events"));
+    assert_eq!(r[4]["error"], json!("bad_command: background acts only through accessibility"));
     assert_eq!(h.acted.borrow().len(), 2);
-    assert!(h.posted.borrow().iter().all(|(m, _)| *m == Mode::Background));
+    assert!(h.posted.borrow().is_empty(), "background does not call Input::post");
 
     // The element moved: the old table no longer holds.
     h.tree.borrow_mut()[0].rect = [10, 10, 80, 30];
     let r = command(&mut brain, &mut c, json!([{"cmd_id": "c6", "line": "press #1", "frame_seq": 2, "mode": "background", "element": el(1)}]));
     assert_eq!(r[0]["error"], json!("stale_target"));
+    // The element is back, but act itself fails: still no Input::post.
+    h.tree.borrow_mut()[0].rect = [600, 300, 80, 30];
+    *h.fail_act.borrow_mut() = true;
+    let r = command(&mut brain, &mut c, json!([{"cmd_id": "c7", "line": "press #1", "frame_seq": 2, "mode": "background", "element": el(1)}]));
+    assert_eq!(r[0]["error"], json!("no_pattern"));
+    assert!(h.posted.borrow().is_empty(), "a failed act is not retried through Input::post");
     // Queries answer with the target's elements only.
     brain.say("ax.query", json!({"query_id": "q1"}));
     c.pump(T).unwrap();
@@ -188,6 +194,20 @@ fn escape_twice_nacks_and_stops_every_later_command() {
     assert_eq!(r[0]["ok"], json!(false));
     assert!(h.posted.borrow().is_empty());
     assert!(!c.capture_once().unwrap());
+}
+
+#[test]
+fn drive_mode_still_posts_system_input() {
+    let (mut c, mut brain, h) = session(Mode::Drive, true);
+    c.cfg.drive_consent = true;
+    assert!(c.capture_once().unwrap());
+    while !brain.idle() {}
+    let r = command(&mut brain, &mut c, json!([
+        {"cmd_id": "c1", "line": "click 10 10", "frame_seq": 1, "mode": "drive"},
+    ]));
+    assert_eq!(r[0]["observed"]["via"], json!("hid-events"));
+    let posted = h.posted.borrow();
+    assert!(posted.iter().all(|(m, _)| *m == Mode::Drive) && !posted.is_empty());
 }
 
 #[test]

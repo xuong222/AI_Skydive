@@ -72,6 +72,8 @@ pub struct FakeAccessibility {
     pub tree: Rc<RefCell<Vec<AxNode>>>,
     pub acted: Rc<RefCell<Vec<(String, AxAction)>>>,
     pub reads: Rc<RefCell<Vec<TargetBinding>>>,
+    /// When set, `act` fails and the session must not fall back to input.
+    pub fail: Rc<RefCell<bool>>,
 }
 
 impl Accessibility for FakeAccessibility {
@@ -80,6 +82,9 @@ impl Accessibility for FakeAccessibility {
         Ok(self.tree.borrow().clone())
     }
     fn act(&mut self, _target: TargetBinding, element: &AxElement, action: &AxAction) -> Result<&'static str, String> {
+        if *self.fail.borrow() {
+            return Err("no_pattern".into());
+        }
         let name = element.title.clone().or(element.label.clone()).unwrap_or_default();
         self.acted.borrow_mut().push((name, action.clone()));
         Ok(match action {
@@ -99,10 +104,13 @@ impl Input for FakeInput {
     fn name(&self) -> &'static str {
         "fake"
     }
-    fn post(&mut self, events: &[PlannedEvent], mode: Mode, target: Option<TargetBinding>) -> Result<&'static str, String> {
+    fn post(&mut self, events: &[PlannedEvent], mode: Mode, _target: Option<TargetBinding>) -> Result<&'static str, String> {
         assert_ne!(mode, Mode::DryRun, "dry-run must never reach an input backend");
+        if mode == Mode::Background {
+            return Err("bad_command: background acts only through accessibility".into());
+        }
         self.posted.borrow_mut().extend(events.iter().cloned().map(|e| (mode, e)));
-        Ok(if mode == Mode::Background && target.is_some() { "pid-events" } else { "hid-events" })
+        Ok("hid-events")
     }
 }
 
@@ -125,6 +133,7 @@ pub struct FakeHandles {
     pub ax_reads: Rc<RefCell<Vec<TargetBinding>>>,
     pub posted: Rc<RefCell<Vec<(Mode, PlannedEvent)>>>,
     pub alive: Rc<RefCell<HashMap<u32, u64>>>,
+    pub fail_act: Rc<RefCell<bool>>,
 }
 
 /// Fake backends. `target` makes the fake capture report frames from that
@@ -146,6 +155,7 @@ pub fn backends(target: Option<TargetBinding>) -> (Backends, FakeHandles) {
         ax_reads: ax.reads.clone(),
         posted: input.posted.clone(),
         alive: probe.alive.clone(),
+        fail_act: ax.fail.clone(),
     };
     (
         Backends { capture: Box::new(capture), ax: Box::new(ax), input: Box::new(input), probe: Box::new(probe) },
