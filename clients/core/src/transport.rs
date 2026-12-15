@@ -4,12 +4,14 @@
 //! (127.0.0.1, ::1 or localhost). A remote brain over `wss://` is a later,
 //! opt-in step.
 
+use std::ffi::OsStr;
 use std::io::ErrorKind;
 use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
+use std::path::{Path, PathBuf};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
 use std::time::Duration;
 
-use tungstenite::{Message, WebSocket};
+use tungstenite::{ClientRequestBuilder, Message, WebSocket};
 
 use crate::protocol::SESSION_PATH;
 
@@ -45,6 +47,92 @@ pub fn loopback_addr(url: &str) -> Result<SocketAddr, String> {
     Ok(addr)
 }
 
+fn nonempty(value: Option<&OsStr>) -> Option<&OsStr> {
+    value.filter(|v| !v.is_empty())
+}
+
+/// Directory that holds `session-<port>.json`. `FREEFALL_SESSION_DIR` is that
+/// directory; otherwise `HOME/.freefall`, then `USERPROFILE/.freefall`.
+pub fn session_directory_from(session_dir: Option<&OsStr>, home: Option<&OsStr>, profile: Option<&OsStr>) -> Result<PathBuf, String> {
+    if let Some(dir) = nonempty(session_dir) {
+        return Ok(PathBuf::from(dir));
+    }
+    if let Some(home) = nonempty(home) {
+        return Ok(PathBuf::from(home).join(".freefall"));
+    }
+    if let Some(profile) = nonempty(profile) {
+        return Ok(PathBuf::from(profile).join(".freefall"));
+    }
+    Err("session token is missing".into())
+}
+
+fn session_directory() -> Result<PathBuf, String> {
+    session_directory_from(
+        std::env::var_os("FREEFALL_SESSION_DIR").as_deref(),
+        std::env::var_os("HOME").as_deref(),
+        std::env::var_os("USERPROFILE").as_deref(),
+    )
+}
+
+fn usable_token(token: &str) -> Result<String, String> {
+    if !token.is_empty() && token.bytes().all(|b| (0x21..=0x7e).contains(&b)) {
+        Ok(token.to_string())
+    } else {
+        Err("session token cannot be sent".into())
+    }
+}
+
+/// `FREEFALL_SESSION_TOKEN` when it is set, otherwise `dir/session-<port>.json`
+/// (`{"host","port","token"}`). The token is not included in errors.
+pub fn read_session_token(port: u16, env_token: Option<&str>, dir: &Path) -> Result<String, String> {
+    if let Some(token) = env_token.map(str::trim).filter(|s| !s.is_empty()) {
+        return usable_token(token);
+    }
+    let path = dir.join(format!("session-{port}.json"));
+    let text = std::fs::read_to_string(&path).map_err(|_| "session token is missing".to_string())?;
+    let value: serde_json::Value = serde_json::from_str(&text).map_err(|_| "session token file is unreadable".to_string())?;
+    if let Some(file_port) = value.get("port").and_then(|p| p.as_u64())
+        && file_port != u64::from(port)
+    {
+        return Err("session token file is for a different port".into());
+    }
+    let token = value.get("token").and_then(|t| t.as_str()).unwrap_or("");
+    usable_token(token).map_err(|_| "session token is missing".to_string())
+}
+
+fn load_session_token(port: u16) -> Result<String, String> {
+    let env_token = std::env::var("FREEFALL_SESSION_TOKEN").ok();
+    let dir = session_directory()?;
+    read_session_token(port, env_token.as_deref(), &dir)
+}
+
+fn percent_encode(token: &str) -> String {
+    let mut out = String::new();
+    for b in token.bytes() {
+        match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => out.push(b as char),
+            _ => out.push_str(&format!("%{b:02X}")),
+        }
+    }
+    out
+}
+
+fn scrub(message: String, token: &str) -> String {
+    message.replace(token, "[redacted]").replace(&percent_encode(token), "[redacted]")
+}
+
+/// WebSocket target with `?token=` and the matching `Authorization: Bearer` value.
+fn authorized_target(url: &str, token: &str) -> Result<(tungstenite::http::Uri, String), String> {
+    let token = usable_token(token)?;
+    let auth = format!("Bearer {token}");
+    tungstenite::http::HeaderValue::from_str(&auth).map_err(|_| "session token cannot be sent")?;
+    let joiner = if url.contains('?') { '&' } else { '?' };
+    let uri = format!("{url}{joiner}token={}", percent_encode(&token))
+        .parse()
+        .map_err(|_| "bad brain address".to_string())?;
+    Ok((uri, auth))
+}
+
 pub struct WsTransport {
     ws: WebSocket<TcpStream>,
 }
@@ -52,10 +140,14 @@ pub struct WsTransport {
 impl WsTransport {
     pub fn connect(url: &str, timeout: Duration) -> Result<Self, String> {
         let addr = loopback_addr(url)?;
+        // Missing token fails before the socket exists, so session.create is never sent.
+        let token = load_session_token(addr.port())?;
+        let (uri, auth) = authorized_target(url, &token)?;
         let stream = TcpStream::connect_timeout(&addr, timeout).map_err(|e| format!("cannot reach the brain: {e}"))?;
         stream.set_nodelay(true).ok();
-        stream.set_read_timeout(Some(timeout)).map_err(|e| e.to_string())?;
-        let (ws, _resp) = tungstenite::client::client(url, stream).map_err(|e| format!("handshake failed: {e}"))?;
+        stream.set_read_timeout(Some(timeout)).map_err(|e| scrub(e.to_string(), &token))?;
+        let request = ClientRequestBuilder::new(uri).with_header("Authorization", auth);
+        let (ws, _resp) = tungstenite::client::client(request, stream).map_err(|e| scrub(format!("handshake failed: {e}"), &token))?;
         Ok(WsTransport { ws })
     }
 }
@@ -128,5 +220,44 @@ mod tests {
         assert!(loopback_addr("ws://127.0.0.1:8765/other").is_err());
         let with_credentials = format!("ws://user{}127.0.0.1:8765/v1/session", '@');
         assert!(loopback_addr(&with_credentials).is_err());
+    }
+
+    #[test]
+    fn session_directory_prefers_an_explicit_dir_then_home() {
+        let home = Path::new("/tmp/home");
+        let profile = Path::new("/tmp/profile");
+        assert_eq!(session_directory_from(Some(OsStr::new("/tmp/sessions")), Some(home.as_os_str()), Some(profile.as_os_str())).unwrap(), PathBuf::from("/tmp/sessions"));
+        assert_eq!(session_directory_from(None, Some(home.as_os_str()), Some(profile.as_os_str())).unwrap(), home.join(".freefall"));
+        assert_eq!(session_directory_from(None, None, Some(profile.as_os_str())).unwrap(), profile.join(".freefall"));
+        assert!(session_directory_from(None, None, None).is_err());
+    }
+
+    #[test]
+    fn token_comes_from_the_env_or_the_port_file_and_is_not_echoed() {
+        let dir = std::env::temp_dir().join(format!("freefall-token-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let token = "abcDEF0123456789abcDEF0123456789";
+        let other = "zzzDEF0123456789zzzDEF0123456789";
+        let body = serde_json::json!({"host": "127.0.0.1", "port": 8765, "token": token});
+        std::fs::write(dir.join("session-8765.json"), body.to_string()).unwrap();
+        assert_eq!(read_session_token(8765, None, &dir).unwrap(), token);
+        assert_eq!(read_session_token(8765, Some(other), &dir).unwrap(), other);
+        let missing = read_session_token(1, None, &dir).unwrap_err();
+        assert_eq!(missing, "session token is missing");
+        assert!(!missing.contains(token));
+        std::fs::write(dir.join("session-9.json"), "{\"port\":8,\"token\":\"abcDEF0123456789abcDEF0123456789\"}").unwrap();
+        assert_eq!(read_session_token(9, None, &dir).unwrap_err(), "session token file is for a different port");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn handshake_sends_the_same_token_as_query_and_bearer() {
+        let token = "abcDEF0123456789+/=abcDEF012345";
+        let (uri, auth) = authorized_target("ws://127.0.0.1:8765/v1/session", token).unwrap();
+        assert_eq!(auth, format!("Bearer {token}"));
+        let query = format!("token={}", percent_encode(token));
+        assert_eq!(uri.query(), Some(query.as_str()));
+        assert!(uri.path() == SESSION_PATH);
+        assert!(authorized_target("ws://127.0.0.1:8765/v1/session", "has space").is_err());
     }
 }

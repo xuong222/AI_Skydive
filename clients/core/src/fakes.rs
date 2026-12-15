@@ -74,6 +74,8 @@ pub struct FakeAccessibility {
     pub reads: Rc<RefCell<Vec<TargetBinding>>>,
     /// When set, `act` fails and the session must not fall back to input.
     pub fail: Rc<RefCell<bool>>,
+    /// Exact error `act` returns. `"unverified"` is a finished call with no visible change.
+    pub act_error: Rc<RefCell<Option<String>>>,
 }
 
 impl Accessibility for FakeAccessibility {
@@ -82,6 +84,9 @@ impl Accessibility for FakeAccessibility {
         Ok(self.tree.borrow().clone())
     }
     fn act(&mut self, _target: TargetBinding, element: &AxElement, action: &AxAction) -> Result<&'static str, String> {
+        if let Some(error) = self.act_error.borrow().clone() {
+            return Err(error);
+        }
         if *self.fail.borrow() {
             return Err("no_pattern".into());
         }
@@ -134,6 +139,7 @@ pub struct FakeHandles {
     pub posted: Rc<RefCell<Vec<(Mode, PlannedEvent)>>>,
     pub alive: Rc<RefCell<HashMap<u32, u64>>>,
     pub fail_act: Rc<RefCell<bool>>,
+    pub act_error: Rc<RefCell<Option<String>>>,
 }
 
 /// Fake backends. `target` makes the fake capture report frames from that
@@ -156,6 +162,7 @@ pub fn backends(target: Option<TargetBinding>) -> (Backends, FakeHandles) {
         posted: input.posted.clone(),
         alive: probe.alive.clone(),
         fail_act: ax.fail.clone(),
+        act_error: ax.act_error.clone(),
     };
     (
         Backends { capture: Box::new(capture), ax: Box::new(ax), input: Box::new(input), probe: Box::new(probe) },

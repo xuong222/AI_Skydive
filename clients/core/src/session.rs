@@ -17,6 +17,56 @@ use crate::media::{self, MediaKind};
 use crate::plan::{self, Mapping};
 use crate::privacy::{self, CaptureScope, FrameGuard, TargetBinding};
 use crate::protocol::*;
+
+struct Executed {
+    observed: Value,
+    status: Option<CommandStatus>,
+}
+
+fn noop_status(line: &Line) -> Option<CommandStatus> {
+    let verb = match line {
+        Line::Wait { .. } => "wait",
+        Line::NoInput { verb } => verb.as_str(),
+        _ => return None,
+    };
+    // say, done, note, task, inspect and wait do not change the screen.
+    // `point` asks for a later click, so this ack is not "succeeded".
+    match verb {
+        "say" | "done" | "note" | "task" | "inspect" | "wait" => Some(CommandStatus::Succeeded),
+        _ => None,
+    }
+}
+
+fn executed(via: &str, observed: Value) -> Executed {
+    let status = match via {
+        "dry-run" | "sendinput" => Some(CommandStatus::Unverified),
+        via if via.starts_with("ax-") => Some(CommandStatus::Succeeded),
+        _ => None,
+    };
+    Executed { observed, status }
+}
+
+fn finish(cmd_id: String, at: f64, outcome: Result<Executed, String>) -> CommandResult {
+    match outcome {
+        Err(error) if error == "unverified" => CommandResult {
+            cmd_id,
+            ok: true,
+            at,
+            error: None,
+            observed: None,
+            status: Some(CommandStatus::Unverified),
+        },
+        Err(error) => CommandResult { cmd_id, ok: false, at, error: Some(error), observed: None, status: None },
+        Ok(done) => CommandResult {
+            cmd_id,
+            ok: true,
+            at,
+            error: None,
+            observed: Some(done.observed),
+            status: done.status,
+        },
+    }
+}
 use crate::safety::{self, ConfirmPolicy, Decision, InputArbiter, UserEvent};
 use crate::transport::{Incoming, Transport};
 
@@ -281,20 +331,16 @@ impl<T: Transport> Client<T> {
 
     fn execute(&mut self, c: &WireCommand) -> CommandResult {
         let outcome = self.run(c);
-        let at = self.now();
-        match outcome {
-            Ok(observed) => CommandResult { cmd_id: c.cmd_id.clone(), ok: true, at, error: None, observed: Some(observed) },
-            Err(error) => CommandResult { cmd_id: c.cmd_id.clone(), ok: false, at, error: Some(error), observed: None },
-        }
+        finish(c.cmd_id.clone(), self.now(), outcome)
     }
 
-    fn run(&mut self, c: &WireCommand) -> Result<Value, String> {
+    fn run(&mut self, c: &WireCommand) -> Result<Executed, String> {
         if self.stopped {
             return Err("bad_command: stopped by the user".into());
         }
         let line = lines::parse(&c.line).map_err(|e| format!("bad_command: {e}"))?;
         if !line.posts_input() {
-            return Ok(json!({ "via": "noop" }));
+            return Ok(Executed { observed: json!({ "via": "noop" }), status: noop_status(&line) });
         }
         let target = self.binding();
         safety::check_mode(self.cfg.mode, c.mode, self.cfg.drive_consent, target.is_some())?;
@@ -306,7 +352,7 @@ impl<T: Transport> Client<T> {
         let events = plan::plan(&line, &mapping)?;
         if self.cfg.mode == Mode::DryRun {
             let planned: Vec<String> = events.iter().map(ToString::to_string).collect();
-            return Ok(json!({ "via": "dry-run", "planned": planned }));
+            return Ok(executed("dry-run", json!({ "via": "dry-run", "planned": planned })));
         }
         // Element lines already returned through Accessibility::act. Anything
         // else in background would be pointer or keyboard input, which is not
@@ -315,10 +361,10 @@ impl<T: Transport> Client<T> {
             return Err("bad_command: background acts only through accessibility".into());
         }
         let via = self.b.input.post(&events, self.cfg.mode, target)?;
-        Ok(json!({ "via": via }))
+        Ok(executed(via, json!({ "via": via })))
     }
 
-    fn run_element(&mut self, c: &WireCommand, line: &Line) -> Result<Value, String> {
+    fn run_element(&mut self, c: &WireCommand, line: &Line) -> Result<Executed, String> {
         let target = self.binding().ok_or("no_target_app")?;
         let r = c.element.as_ref().ok_or("bad_command: element line without a table")?;
         let n = match line {
@@ -360,10 +406,10 @@ impl<T: Transport> Client<T> {
                 AxAction::Focus => "focus",
                 AxAction::Insert(_) => "insert",
             };
-            return Ok(json!({ "via": "dry-run", "planned": [format!("ax {verb} #{n}")], "element": read_back }));
+            return Ok(executed("dry-run", json!({ "via": "dry-run", "planned": [format!("ax {verb} #{n}")], "element": read_back })));
         }
         let via = self.b.ax.act(target, &current, &action)?;
-        Ok(json!({ "via": via, "element": read_back }))
+        Ok(executed(via, json!({ "via": via, "element": read_back })))
     }
 
     /// Feed one user input event from the OS monitor. Esc twice stops the
@@ -394,5 +440,34 @@ impl<T: Transport> Client<T> {
             drive_consent: (self.cfg.mode == Mode::Drive).then_some(self.cfg.drive_consent),
         };
         self.send(ev::CLIENT_STATE, &state)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn done(via: &str) -> Result<Executed, String> {
+        Ok(executed(via, json!({ "via": via })))
+    }
+
+    #[test]
+    fn status_follows_the_outcome_and_failures_stay_unmarked() {
+        let failed = finish("c".into(), 1.0, Err("stale_target".into()));
+        assert!(!failed.ok && failed.status.is_none() && failed.error.as_deref() == Some("stale_target"));
+        let stopped = finish("c".into(), 1.0, Err("bad_command: stopped by the user".into()));
+        assert!(stopped.status.is_none() && !matches!(stopped.status, Some(CommandStatus::Succeeded)));
+        let unseen = finish("c".into(), 1.0, Err("unverified".into()));
+        assert!(unseen.ok && unseen.error.is_none() && unseen.status == Some(CommandStatus::Unverified));
+        assert_eq!(finish("c".into(), 1.0, done("dry-run")).status, Some(CommandStatus::Unverified));
+        assert_eq!(finish("c".into(), 1.0, done("sendinput")).status, Some(CommandStatus::Unverified));
+        assert_eq!(finish("c".into(), 1.0, done("ax-press")).status, Some(CommandStatus::Succeeded));
+        assert_eq!(finish("c".into(), 1.0, done("ax-focus")).status, Some(CommandStatus::Succeeded));
+        assert_eq!(finish("c".into(), 1.0, done("hid-events")).status, None);
+        let say = Executed { observed: json!({ "via": "noop" }), status: noop_status(&Line::NoInput { verb: "say".into() }) };
+        assert_eq!(finish("c".into(), 1.0, Ok(say)).status, Some(CommandStatus::Succeeded));
+        let point = Executed { observed: json!({ "via": "noop" }), status: noop_status(&Line::NoInput { verb: "point".into() }) };
+        assert_eq!(finish("c".into(), 1.0, Ok(point)).status, None);
     }
 }
