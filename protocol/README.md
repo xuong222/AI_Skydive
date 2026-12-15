@@ -14,7 +14,8 @@ validates against the schema; binary frames carry media with a 13-byte header
   `x-direction` (`client-to-brain` or `brain-to-client`), `x-swift` (the
   Swift type) and `examples`.
 - `x-media`, `x-modes` (`dry-run` is the default), `x-capabilities`,
-  `x-client-errors` and `x-observed-via`: the enumerations clients share.
+  `x-client-errors`, `x-command-status` and `x-observed-via`: the enumerations
+  clients share.
 
 Unknown fields are rejected (`additionalProperties: false`), so a field added
 on one side and not here fails the tests.
@@ -45,6 +46,18 @@ on one side and not here fails the tests.
 - Accessibility reads only the bound target. Secure text fields and everything
   under them are never read or listed. Another app's name never goes to the
   brain (`client.state.frontmost_app` is the target's name or null).
+- Every command is acknowledged on `computer.command.results` (no second
+  channel). Each result's optional `status` is one of `x-command-status`:
+  `accepted` (the client has the command, the action is not finished),
+  `succeeded` (the action finished and the runtime verified the resulting
+  state), or `unverified` (the call returned, but that state is not visible).
+  The brain counts the step done only for `succeeded`. `accepted` and
+  `unverified` are not done, and their side effects are not assumed. When
+  `status` is sent, `ok` is true and `error` is absent. `ok: false` with
+  `error` is an explicit failure, including a higher-privileged window
+  refusing the action, and is never `succeeded`. Clients that omit `status`
+  keep the previous signal: `ok: true` means the command finished. User
+  takeover is still `computer.input.nack`.
 - Esc twice stops everything (`computer.input.nack` with scope `escape`).
 - A client without UI denies every `confirm.request`.
 - The brain listens on loopback only unless the user opts into a remote brain.

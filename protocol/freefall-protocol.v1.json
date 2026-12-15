@@ -25,6 +25,7 @@
   "x-default-mode": "dry-run",
   "x-capabilities": ["ax.query", "ax.elements", "live", "voice.out"],
   "x-client-errors": ["stale_target", "no_frame_mapping", "no_target_app", "off_target_window", "off_target_element", "element_disabled", "bad_command"],
+  "x-command-status": ["accepted", "succeeded", "unverified"],
   "x-observed-via": ["ax-press", "ax-focus", "ax-insert", "ax-value", "ax-confirm", "pid-events", "hid-events", "dry-run", "noop"],
   "$ref": "#/$defs/Envelope",
   "$defs": {
@@ -137,15 +138,26 @@
     },
     "CommandResult": {
       "x-swift": "CommandResult", "x-direction": "client-to-brain",
+      "description": "One acknowledgement on computer.command.results. ok false with error is an explicit failure, including when a higher-privileged window refuses the action: that result is never status succeeded, and the step is not done. Optional status is the completion outcome when the client sends it, and then ok is true and error is absent. accepted: the client has the command and the action is not finished. succeeded: the action finished and the runtime verified the resulting state; the brain treats the step as done only for this value. unverified: the call returned but the runtime cannot see that state, so the step is not done and its side effects are not assumed. Clients that omit status keep the previous signal: ok true means the command finished.",
       "type": "object", "required": ["cmd_id", "ok", "at"], "additionalProperties": false,
       "properties": {
         "cmd_id": {"type": "string"},
         "ok": {"type": "boolean"},
         "at": {"type": "number"},
         "error": {"type": "string"},
-        "observed": {"type": "object"}
+        "observed": {"type": "object"},
+        "status": {"enum": ["accepted", "succeeded", "unverified"]}
       },
-      "examples": [{"cmd_id": "0002", "ok": false, "at": 2.5, "error": "stale_target"}]
+      "allOf": [
+        {"if": {"required": ["status"], "properties": {"status": {"enum": ["accepted", "succeeded", "unverified"]}}},
+         "then": {"properties": {"ok": {"const": true}, "error": false}}}
+      ],
+      "examples": [
+        {"cmd_id": "0002", "ok": false, "at": 2.5, "error": "stale_target"},
+        {"cmd_id": "0003", "ok": true, "at": 1.5, "status": "accepted"},
+        {"cmd_id": "0004", "ok": true, "at": 1.6, "status": "succeeded", "observed": {"via": "ax-press"}},
+        {"cmd_id": "0005", "ok": true, "at": 1.7, "status": "unverified", "observed": {"via": "ax-value"}}
+      ]
     },
     "InputNack": {
       "x-events": ["computer.input.nack"], "x-direction": "client-to-brain", "x-swift": "InputNack",
