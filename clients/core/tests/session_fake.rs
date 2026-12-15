@@ -105,8 +105,10 @@ fn full_screen_dry_run_plans_and_posts_nothing() {
     assert!(r[4]["error"].as_str().unwrap().starts_with("bad_command: mode drive"));
     assert!(r[4].get("status").is_none());
     assert_eq!(r[5]["error"], json!("no_target_app"));
+    assert_eq!(r[6]["ok"], json!(true));
     assert_eq!(r[6]["observed"]["via"], json!("noop"));
-    assert!(r[6].get("status").is_none(), "point does not claim the screen changed");
+    assert_eq!(r[6]["status"], json!("accepted"));
+    assert!(r[6].get("error").is_none());
     assert_eq!(r[7]["status"], json!("succeeded"));
     assert!(h.posted.borrow().is_empty(), "dry-run never posts");
     assert!(h.ax_reads.borrow().is_empty(), "no app is read without a target");
@@ -233,8 +235,10 @@ fn drive_mode_still_posts_system_input() {
     let r = command(&mut brain, &mut c, json!([
         {"cmd_id": "c1", "line": "click 10 10", "frame_seq": 1, "mode": "drive"},
     ]));
+    assert_eq!(r[0]["ok"], json!(true));
     assert_eq!(r[0]["observed"]["via"], json!("hid-events"));
-    assert!(r[0].get("status").is_none(), "hid-events is not a verified app change");
+    assert_eq!(r[0]["status"], json!("unverified"));
+    assert!(r[0].get("error").is_none());
     let posted = h.posted.borrow();
     assert!(posted.iter().all(|(m, _)| *m == Mode::Drive) && !posted.is_empty());
 }

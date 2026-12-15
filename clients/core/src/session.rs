@@ -30,18 +30,20 @@ fn noop_status(line: &Line) -> Option<CommandStatus> {
         _ => return None,
     };
     // say, done, note, task, inspect and wait do not change the screen.
-    // `point` asks for a later click, so this ack is not "succeeded".
+    // `point` only asks for a later click, so the action is not finished.
     match verb {
         "say" | "done" | "note" | "task" | "inspect" | "wait" => Some(CommandStatus::Succeeded),
+        "point" => Some(CommandStatus::Accepted),
         _ => None,
     }
 }
 
 fn executed(via: &str, observed: Value) -> Executed {
     let status = match via {
-        "dry-run" | "sendinput" => Some(CommandStatus::Unverified),
         via if via.starts_with("ax-") => Some(CommandStatus::Succeeded),
-        _ => None,
+        // dry-run, sendinput, hid-events, and any other posted via: the call
+        // returned, but nothing read the app back.
+        _ => Some(CommandStatus::Unverified),
     };
     Executed { observed, status }
 }
@@ -464,10 +466,14 @@ mod tests {
         assert_eq!(finish("c".into(), 1.0, done("sendinput")).status, Some(CommandStatus::Unverified));
         assert_eq!(finish("c".into(), 1.0, done("ax-press")).status, Some(CommandStatus::Succeeded));
         assert_eq!(finish("c".into(), 1.0, done("ax-focus")).status, Some(CommandStatus::Succeeded));
-        assert_eq!(finish("c".into(), 1.0, done("hid-events")).status, None);
+        let posted = finish("c".into(), 1.0, done("hid-events"));
+        assert!(posted.ok && posted.error.is_none() && posted.status == Some(CommandStatus::Unverified));
+        let unknown = finish("c".into(), 1.0, done("other-via"));
+        assert!(unknown.ok && unknown.error.is_none() && unknown.status == Some(CommandStatus::Unverified));
         let say = Executed { observed: json!({ "via": "noop" }), status: noop_status(&Line::NoInput { verb: "say".into() }) };
         assert_eq!(finish("c".into(), 1.0, Ok(say)).status, Some(CommandStatus::Succeeded));
         let point = Executed { observed: json!({ "via": "noop" }), status: noop_status(&Line::NoInput { verb: "point".into() }) };
-        assert_eq!(finish("c".into(), 1.0, Ok(point)).status, None);
+        let point = finish("c".into(), 1.0, Ok(point));
+        assert!(point.ok && point.error.is_none() && point.status == Some(CommandStatus::Accepted));
     }
 }
