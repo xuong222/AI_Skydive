@@ -2,6 +2,7 @@
 
 import asyncio
 import json
+import sys
 from contextlib import asynccontextmanager
 from io import BytesIO
 
@@ -298,4 +299,9 @@ def test_cli_live_without_a_terminal_aborts_cleanly(monkeypatch, capsys):
         raise EOFError
     monkeypatch.setattr("builtins.input", no_tty)
     assert main(["run", "--live", "--provider", "openai:gpt-test", "--text", "hi", "--no-tap"]) == 2
-    assert "no terminal" in capsys.readouterr().out
+    out = capsys.readouterr().out
+    # Windows refuses --live without the Esc hook before it asks for a confirmation.
+    if sys.platform == "win32":
+        assert "Windows live input requires" in out
+    else:
+        assert "no terminal" in out
