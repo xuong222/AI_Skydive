@@ -3,13 +3,23 @@
 //!
 //! - Reads only the target's own top-level windows (pid plus creation time),
 //!   one cache request per window, the control view only.
-//! - A password field's value is never read, and nothing under it is walked:
-//!   it is listed as secure and the core drops it from every table.
+//! - A password field stays on the tree, so the field is recorded. Its value
+//!   is never read, and nothing under it is walked. It is marked secure, and
+//!   the core drops it from every table.
 //! - Values are read only for fields, combo boxes and sliders, clipped to
 //!   [`uia::MAX_VALUE_CHARS`].
 //! - `act` works on the element the last `tree` read found (the session
 //!   re-reads the tree right before it acts), matched by role, names and
 //!   frame; anything else is `stale_target`.
+//! - Background actions call only a pattern the control already supports:
+//!   Invoke, Toggle, SelectionItem, ExpandCollapse, Value, Focus, and the
+//!   LegacyIAccessible default action. No match is [`uia::NO_PATTERN`] and
+//!   nothing is called. The pointer stays put, and no window message is posted.
+//! - After a pattern call returns, the control is read again. The expected
+//!   state keeps that pattern's existing via string (`ax-press`, `ax-focus`,
+//!   `ax-value`). A call that returned without that state is
+//!   [`uia::UNVERIFIED`], which is not success. A high-privilege failure is
+//!   the existing `uia:` error, never `Ok`.
 
 use std::collections::HashMap;
 use std::ffi::c_void;
@@ -24,8 +34,9 @@ use windows::Win32::UI::Accessibility::{
     IUIAutomationExpandCollapsePattern, IUIAutomationInvokePattern, IUIAutomationLegacyIAccessiblePattern,
     IUIAutomationSelectionItemPattern, IUIAutomationTogglePattern, IUIAutomationValuePattern, TreeScope_Subtree,
     UIA_AutomationIdPropertyId, UIA_BoundingRectanglePropertyId, UIA_ControlTypePropertyId,
-    UIA_ExpandCollapsePatternId, UIA_HelpTextPropertyId, UIA_InvokePatternId, UIA_IsEnabledPropertyId,
-    UIA_IsPasswordPropertyId, UIA_LegacyIAccessiblePatternId, UIA_NamePropertyId, UIA_ProcessIdPropertyId,
+    ExpandCollapseState_Expanded, ExpandCollapseState_PartiallyExpanded, UIA_ExpandCollapsePatternId,
+    UIA_HelpTextPropertyId, UIA_InvokePatternId, UIA_IsEnabledPropertyId, UIA_IsPasswordPropertyId,
+    UIA_LegacyIAccessiblePatternId, UIA_NamePropertyId, UIA_PATTERN_ID, UIA_ProcessIdPropertyId,
     UIA_SelectionItemPatternId, UIA_TogglePatternId, UIA_ValuePatternId,
 };
 use windows::core::BSTR;
@@ -155,57 +166,275 @@ impl Walk<'_> {
     }
 }
 
-fn try_press(el: &IUIAutomationElement, way: PressWay) -> Option<&'static str> {
-    unsafe {
-        match way {
-            PressWay::Focus => el.SetFocus().ok().map(|_| "ax-focus"),
-            PressWay::Invoke => el
-                .GetCurrentPatternAs::<IUIAutomationInvokePattern>(UIA_InvokePatternId)
-                .and_then(|p| p.Invoke())
-                .ok()
-                .map(|_| "ax-press"),
-            PressWay::Toggle => el
-                .GetCurrentPatternAs::<IUIAutomationTogglePattern>(UIA_TogglePatternId)
-                .and_then(|p| p.Toggle())
-                .ok()
-                .map(|_| "ax-press"),
-            PressWay::Select => el
-                .GetCurrentPatternAs::<IUIAutomationSelectionItemPattern>(UIA_SelectionItemPatternId)
-                .and_then(|p| p.Select())
-                .ok()
-                .map(|_| "ax-press"),
-            PressWay::ExpandCollapse => el
-                .GetCurrentPatternAs::<IUIAutomationExpandCollapsePattern>(UIA_ExpandCollapsePatternId)
-                .and_then(|p| {
-                    if p.CurrentExpandCollapseState()? == ExpandCollapseState_Collapsed { p.Expand() } else { p.Collapse() }
-                })
-                .ok()
-                .map(|_| "ax-press"),
-            PressWay::DefaultAction => el
-                .GetCurrentPatternAs::<IUIAutomationLegacyIAccessiblePattern>(UIA_LegacyIAccessiblePatternId)
-                .and_then(|p| p.DoDefaultAction())
-                .ok()
-                .map(|_| "ax-press"),
-        }
+fn is_privilege(e: &windows::core::Error) -> bool {
+    uia::hresult_kind(e.code().0 as u32) == uia::HResultKind::Privilege
+}
+
+/// `Ok(Some)` when the control implements the pattern. `Ok(None)` when it does
+/// not: the caller must not call it. Privilege and any other failure come back
+/// as the existing `uia:` error so they cannot be reported as success.
+fn supported_pattern<T: windows::core::Interface>(
+    el: &IUIAutomationElement,
+    id: UIA_PATTERN_ID,
+    context: &str,
+) -> Result<Option<T>, String> {
+    match unsafe { el.GetCurrentPatternAs::<T>(id) } {
+        Ok(pattern) => Ok(Some(pattern)),
+        Err(e) if is_privilege(&e) => Err(err(context)(e)),
+        Err(e) if uia::pattern_absent(e.code().0 as u32) => Ok(None),
+        Err(e) => Err(err(context)(e)),
     }
 }
 
-/// `type #N "text"`: append to the field's value and read it back, like the
-/// macOS client's set-value path. Read-only fields refuse.
-fn insert(el: &IUIAutomationElement, text: &str) -> Result<&'static str, String> {
-    unsafe {
-        let p = el
-            .GetCurrentPatternAs::<IUIAutomationValuePattern>(UIA_ValuePatternId)
-            .map_err(|_| "no_ax_action: the element takes no text".to_string())?;
-        if p.CurrentIsReadOnly().map(|b| b.as_bool()).unwrap_or(true) {
-            return Err("no_ax_action: the field is read-only".into());
-        }
-        let before = p.CurrentValue().map(|v| string(&v)).unwrap_or_default();
-        let want = format!("{before}{text}");
-        p.SetValue(&BSTR::from(want.as_str())).map_err(err("set value"))?;
-        let after = p.CurrentValue().map(|v| string(&v)).unwrap_or_default();
-        if after == want { Ok("ax-value") } else { Err("no_ax_action: the field did not take the text".into()) }
+/// A pattern used only to read state. Absence is `None`. Privilege is an error.
+fn peek_pattern<T: windows::core::Interface>(el: &IUIAutomationElement, id: UIA_PATTERN_ID) -> Result<Option<T>, String> {
+    match unsafe { el.GetCurrentPatternAs::<T>(id) } {
+        Ok(pattern) => Ok(Some(pattern)),
+        Err(e) if is_privilege(&e) => Err(err("read")(e)),
+        Err(_) => Ok(None),
     }
+}
+
+fn opt_bool(r: windows::core::Result<windows::core::BOOL>) -> Result<Option<bool>, String> {
+    match r {
+        Ok(b) => Ok(Some(b.as_bool())),
+        Err(e) if is_privilege(&e) => Err(err("read")(e)),
+        Err(_) => Ok(None),
+    }
+}
+
+/// True when the value must not be read: a password field, or a field we
+/// cannot classify. Privilege is the existing `uia:` error.
+fn skip_value(el: &IUIAutomationElement, context: &str) -> Result<bool, String> {
+    match unsafe { el.CurrentIsPassword() } {
+        Ok(b) => Ok(b.as_bool()),
+        Err(e) if is_privilege(&e) => Err(err(context)(e)),
+        Err(_) => Ok(true),
+    }
+}
+
+fn snapshot(el: &IUIAutomationElement) -> Result<uia::Seen, String> {
+    let mut seen = uia::Seen::default();
+    seen.name = match unsafe { el.CurrentName() } {
+        Ok(b) => Some(string(&b)),
+        Err(e) if is_privilege(&e) => return Err(err("read")(e)),
+        Err(_) => None,
+    };
+    seen.enabled = opt_bool(unsafe { el.CurrentIsEnabled() })?;
+    seen.offscreen = opt_bool(unsafe { el.CurrentIsOffscreen() })?;
+    seen.focused = opt_bool(unsafe { el.CurrentHasKeyboardFocus() })?;
+    if !skip_value(el, "read")?
+        && let Some(pattern) = peek_pattern::<IUIAutomationValuePattern>(el, UIA_ValuePatternId)?
+    {
+        seen.value = match unsafe { pattern.CurrentValue() } {
+            Ok(v) => Some(string(&v)),
+            Err(e) if is_privilege(&e) => return Err(err("read")(e)),
+            Err(_) => None,
+        };
+    }
+    if let Some(pattern) = peek_pattern::<IUIAutomationTogglePattern>(el, UIA_TogglePatternId)? {
+        seen.toggle = match unsafe { pattern.CurrentToggleState() } {
+            Ok(state) => Some(state.0),
+            Err(e) if is_privilege(&e) => return Err(err("read")(e)),
+            Err(_) => None,
+        };
+    }
+    if let Some(pattern) = peek_pattern::<IUIAutomationSelectionItemPattern>(el, UIA_SelectionItemPatternId)? {
+        seen.selected = match unsafe { pattern.CurrentIsSelected() } {
+            Ok(b) => Some(b.as_bool()),
+            Err(e) if is_privilege(&e) => return Err(err("read")(e)),
+            Err(_) => None,
+        };
+    }
+    if let Some(pattern) = peek_pattern::<IUIAutomationExpandCollapsePattern>(el, UIA_ExpandCollapsePatternId)? {
+        seen.expand = match unsafe { pattern.CurrentExpandCollapseState() } {
+            Ok(state) => Some(state.0),
+            Err(e) if is_privilege(&e) => return Err(err("read")(e)),
+            Err(_) => None,
+        };
+    }
+    Ok(seen)
+}
+
+enum Way {
+    /// The control does not support this pattern. Nothing was called.
+    Skip,
+    Done(&'static str),
+    /// The call itself failed. Another supported pattern may be tried.
+    Fail(String),
+}
+
+enum Called {
+    Returned,
+    Failed(String),
+}
+
+fn perform(context: &str, result: windows::core::Result<()>) -> Result<Called, String> {
+    match result {
+        Ok(()) => Ok(Called::Returned),
+        Err(e) if is_privilege(&e) => Err(err(context)(e)),
+        Err(e) => Ok(Called::Failed(err(context)(e))),
+    }
+}
+
+fn outcome(via: &'static str, expect: uia::Expect, after: &uia::Seen) -> Result<Way, String> {
+    uia::judged(via, &expect, after).map(Way::Done).map_err(|e| e.to_string())
+}
+
+fn act_focus(el: &IUIAutomationElement) -> Result<Way, String> {
+    match unsafe { el.CurrentIsKeyboardFocusable() } {
+        Ok(b) if !b.as_bool() => return Ok(Way::Skip),
+        Err(e) if is_privilege(&e) => return Err(err("focus")(e)),
+        Err(_) => return Ok(Way::Skip),
+        Ok(_) => {}
+    }
+    if let Called::Failed(msg) = perform("focus", unsafe { el.SetFocus() })? {
+        return Ok(Way::Fail(msg));
+    }
+    let mut after = uia::Seen::default();
+    after.focused = match unsafe { el.CurrentHasKeyboardFocus() } {
+        Ok(b) => Some(b.as_bool()),
+        Err(e) if is_privilege(&e) => return Err(err("focus")(e)),
+        Err(_) => None,
+    };
+    outcome("ax-focus", uia::Expect::Focused, &after)
+}
+
+fn act_invoke(el: &IUIAutomationElement) -> Result<Way, String> {
+    let Some(pattern) = supported_pattern::<IUIAutomationInvokePattern>(el, UIA_InvokePatternId, "invoke")? else {
+        return Ok(Way::Skip);
+    };
+    let before = snapshot(el)?;
+    if let Called::Failed(msg) = perform("invoke", unsafe { pattern.Invoke() })? {
+        return Ok(Way::Fail(msg));
+    }
+    outcome("ax-press", uia::Expect::Changed(before), &snapshot(el)?)
+}
+
+fn act_toggle(el: &IUIAutomationElement) -> Result<Way, String> {
+    let Some(pattern) = supported_pattern::<IUIAutomationTogglePattern>(el, UIA_TogglePatternId, "toggle")? else {
+        return Ok(Way::Skip);
+    };
+    let before = match unsafe { pattern.CurrentToggleState() } {
+        Ok(state) => state.0,
+        Err(e) if is_privilege(&e) => return Err(err("toggle")(e)),
+        Err(e) => return Ok(Way::Fail(err("toggle")(e))),
+    };
+    if let Called::Failed(msg) = perform("toggle", unsafe { pattern.Toggle() })? {
+        return Ok(Way::Fail(msg));
+    }
+    let mut after = uia::Seen::default();
+    after.toggle = match unsafe { pattern.CurrentToggleState() } {
+        Ok(state) => Some(state.0),
+        Err(e) if is_privilege(&e) => return Err(err("toggle")(e)),
+        Err(_) => None,
+    };
+    outcome("ax-press", uia::Expect::Toggled { before }, &after)
+}
+
+fn act_select(el: &IUIAutomationElement) -> Result<Way, String> {
+    let Some(pattern) = supported_pattern::<IUIAutomationSelectionItemPattern>(el, UIA_SelectionItemPatternId, "select")?
+    else {
+        return Ok(Way::Skip);
+    };
+    if let Called::Failed(msg) = perform("select", unsafe { pattern.Select() })? {
+        return Ok(Way::Fail(msg));
+    }
+    let mut after = uia::Seen::default();
+    after.selected = match unsafe { pattern.CurrentIsSelected() } {
+        Ok(b) => Some(b.as_bool()),
+        Err(e) if is_privilege(&e) => return Err(err("select")(e)),
+        Err(_) => None,
+    };
+    outcome("ax-press", uia::Expect::Selected, &after)
+}
+
+fn act_expand(el: &IUIAutomationElement) -> Result<Way, String> {
+    let Some(pattern) = supported_pattern::<IUIAutomationExpandCollapsePattern>(el, UIA_ExpandCollapsePatternId, "expand")?
+    else {
+        return Ok(Way::Skip);
+    };
+    let state = match unsafe { pattern.CurrentExpandCollapseState() } {
+        Ok(state) => state.0,
+        Err(e) if is_privilege(&e) => return Err(err("expand")(e)),
+        Err(e) => return Ok(Way::Fail(err("expand")(e))),
+    };
+    let expect = if state == ExpandCollapseState_Collapsed.0 {
+        if let Called::Failed(msg) = perform("expand", unsafe { pattern.Expand() })? {
+            return Ok(Way::Fail(msg));
+        }
+        uia::Expect::Expanded
+    } else if state == ExpandCollapseState_Expanded.0 || state == ExpandCollapseState_PartiallyExpanded.0 {
+        if let Called::Failed(msg) = perform("expand", unsafe { pattern.Collapse() })? {
+            return Ok(Way::Fail(msg));
+        }
+        uia::Expect::Collapsed
+    } else {
+        // A leaf exposes the pattern and has no expand or collapse to call.
+        return Ok(Way::Skip);
+    };
+    let mut after = uia::Seen::default();
+    after.expand = match unsafe { pattern.CurrentExpandCollapseState() } {
+        Ok(state) => Some(state.0),
+        Err(e) if is_privilege(&e) => return Err(err("expand")(e)),
+        Err(_) => None,
+    };
+    outcome("ax-press", expect, &after)
+}
+
+fn act_default(el: &IUIAutomationElement) -> Result<Way, String> {
+    let Some(pattern) =
+        supported_pattern::<IUIAutomationLegacyIAccessiblePattern>(el, UIA_LegacyIAccessiblePatternId, "default action")?
+    else {
+        return Ok(Way::Skip);
+    };
+    let before = snapshot(el)?;
+    if let Called::Failed(msg) = perform("default action", unsafe { pattern.DoDefaultAction() })? {
+        return Ok(Way::Fail(msg));
+    }
+    outcome("ax-press", uia::Expect::Changed(before), &snapshot(el)?)
+}
+
+fn act_way(el: &IUIAutomationElement, way: PressWay) -> Result<Way, String> {
+    match way {
+        PressWay::Focus => act_focus(el),
+        PressWay::Invoke => act_invoke(el),
+        PressWay::Toggle => act_toggle(el),
+        PressWay::Select => act_select(el),
+        PressWay::ExpandCollapse => act_expand(el),
+        PressWay::DefaultAction => act_default(el),
+    }
+}
+
+/// `type #N "text"`: append through ValuePattern and read the value back.
+/// A password field is not read and not written. Read-only fields refuse.
+fn insert(el: &IUIAutomationElement, text: &str) -> Result<&'static str, String> {
+    if skip_value(el, "set value")? {
+        return Err(uia::NO_PATTERN.into());
+    }
+    let Some(pattern) = supported_pattern::<IUIAutomationValuePattern>(el, UIA_ValuePatternId, "set value")? else {
+        return Err(uia::NO_PATTERN.into());
+    };
+    match unsafe { pattern.CurrentIsReadOnly() } {
+        Ok(b) if b.as_bool() => return Err("no_ax_action: the field is read-only".into()),
+        Ok(_) => {}
+        Err(e) => return Err(err("set value")(e)),
+    }
+    let before = match unsafe { pattern.CurrentValue() } {
+        Ok(v) => string(&v),
+        Err(e) => return Err(err("set value")(e)),
+    };
+    let want = format!("{before}{text}");
+    if let Err(e) = unsafe { pattern.SetValue(&BSTR::from(want.as_str())) } {
+        return Err(err("set value")(e));
+    }
+    let after = match unsafe { pattern.CurrentValue() } {
+        Ok(v) => string(&v),
+        Err(e) if is_privilege(&e) => return Err(err("set value")(e)),
+        Err(_) => return Err(uia::UNVERIFIED.into()),
+    };
+    let seen = uia::Seen { value: Some(after), ..uia::Seen::default() };
+    uia::judged("ax-value", &uia::Expect::Value(want), &seen).map_err(|e| e.to_string())
 }
 
 impl Accessibility for UiaAccessibility {
@@ -237,11 +466,23 @@ impl Accessibility for UiaAccessibility {
             .map(|(_, el)| el.clone())
             .ok_or("stale_target")?;
         match action {
-            AxAction::Focus => unsafe { el.SetFocus() }.map(|_| "ax-focus").map_err(err("focus")),
-            AxAction::Press => uia::press_ways(&element.role)
-                .iter()
-                .find_map(|&way| try_press(&el, way))
-                .ok_or_else(|| "no_ax_action: the element has no pattern to press".to_string()),
+            AxAction::Focus => match act_focus(&el)? {
+                Way::Done(via) => Ok(via),
+                Way::Skip => Err(uia::NO_PATTERN.into()),
+                Way::Fail(msg) => Err(msg),
+            },
+            AxAction::Press => {
+                let mut failed: Option<String> = None;
+                for &way in uia::press_ways(&element.role) {
+                    match act_way(&el, way)? {
+                        Way::Skip => {}
+                        Way::Done(via) => return Ok(via),
+                        Way::Fail(msg) => failed = Some(msg),
+                    }
+                }
+                // A failed call keeps that error. No supported pattern means nothing was called.
+                Err(failed.unwrap_or_else(|| uia::NO_PATTERN.into()))
+            }
             AxAction::Insert(text) => insert(&el, text),
         }
     }
