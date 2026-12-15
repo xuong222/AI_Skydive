@@ -8,6 +8,7 @@
 use std::io::{BufRead, BufReader};
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
+use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
 use freefall_client_core::fakes;
@@ -43,6 +44,17 @@ fn repo() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("..").join("..")
 }
 
+fn session_dir() -> &'static PathBuf {
+    static DIR: OnceLock<PathBuf> = OnceLock::new();
+    DIR.get_or_init(|| {
+        let dir = std::env::temp_dir().join("freefall-client-core-session");
+        std::fs::create_dir_all(&dir).unwrap();
+        // connect() reads this directory. Set once; tests write one file per port.
+        unsafe { std::env::set_var("FREEFALL_SESSION_DIR", &dir) };
+        dir
+    })
+}
+
 fn brain() -> Option<FakeBrain> {
     let Ok(python) = std::env::var("FREEFALL_PYTHON") else {
         eprintln!("skipped: set FREEFALL_PYTHON to a Python with the brain installed");
@@ -51,23 +63,29 @@ fn brain() -> Option<FakeBrain> {
     let root = repo();
     let data = root.join(".scratch/fake-brain");
     std::fs::create_dir_all(&data).unwrap();
-    let mut child = Command::new(python)
-        .arg(root.join("clients/scripts/fake_brain.py"))
+    let inherited = std::env::var("FREEFALL_SESSION_TOKEN").ok().filter(|s| !s.is_empty());
+    let issued = inherited.clone().unwrap_or_else(|| "a".repeat(32));
+    let mut cmd = Command::new(python);
+    cmd.arg(root.join("clients/scripts/fake_brain.py"))
         .arg("--data-dir")
         .arg(&data)
         .current_dir(&root)
         .env_remove("OPENAI_API_KEY")
         .env_remove("ANTHROPIC_API_KEY")
         .env_remove("GEMINI_API_KEY")
-        .env_remove("OPENROUTER_API_KEY")
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::inherit())
-        .spawn()
-        .expect("start the fake brain");
+        .env_remove("OPENROUTER_API_KEY");
+    if inherited.is_none() {
+        cmd.env("FREEFALL_SESSION_TOKEN", &issued);
+    }
+    let mut child = cmd.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::inherit()).spawn().expect("start the fake brain");
     let mut line = String::new();
     BufReader::new(child.stdout.take().unwrap()).read_line(&mut line).unwrap();
     let port = line.trim().strip_prefix("PORT ").unwrap_or_else(|| panic!("fake brain said {line:?}"));
+    if inherited.is_none() {
+        let port_num: u16 = port.parse().expect("brain port");
+        let body = serde_json::json!({"host": "127.0.0.1", "port": port_num, "token": issued});
+        std::fs::write(session_dir().join(format!("session-{port}.json")), body.to_string()).unwrap();
+    }
     Some(FakeBrain { child, url: format!("ws://127.0.0.1:{port}/v1/session") })
 }
 
@@ -136,11 +154,26 @@ fn private_background_demo_with_the_real_brain_stays_on_the_target() {
     let t = WsTransport::connect(&b.url, Duration::from_secs(5)).unwrap();
     let mut c = Client::new(cfg, t, backends);
     c.start(Duration::from_secs(5)).unwrap();
-    run_demo(&mut c);
-    assert!(c.results.iter().all(|r| r.ok), "{:?}", c.results);
-    let posted = h.posted.borrow();
-    assert!(!posted.is_empty(), "background input went to the fake target");
-    assert!(posted.iter().all(|(m, _)| *m == Mode::Background));
+    c.capture_once().unwrap();
+    c.send_text("show me a dry run").unwrap();
+    let deadline = Instant::now() + Duration::from_secs(20);
+    let mut last = Instant::now();
+    while Instant::now() < deadline {
+        if let Some(BrainEvent::TaskUpdated(t)) = c.pump(Duration::from_millis(100)).unwrap()
+            && matches!(t.state.as_str(), "done" | "stopped")
+        {
+            break;
+        }
+        if last.elapsed() > Duration::from_millis(500) {
+            c.capture_once().unwrap();
+            last = Instant::now();
+        }
+    }
+    assert!(h.posted.borrow().is_empty(), "background does not call Input::post");
     assert!(h.ax_reads.borrow().iter().all(|r| *r == APP));
-    assert!(!c.log.iter().any(|l| l.starts_with("brain error")), "{:?}", c.log);
+    assert!(
+        c.results.iter().any(|r| r.error.as_deref().is_some_and(|e| e.contains("through accessibility"))),
+        "a pointer command in background fails closed: {:?}",
+        c.results
+    );
 }

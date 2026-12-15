@@ -88,14 +88,28 @@ fn full_screen_dry_run_plans_and_posts_nothing() {
         {"cmd_id": "c4", "line": "click 640 360", "frame_seq": 99, "mode": "dry-run"},
         {"cmd_id": "c5", "line": "click 640 360", "frame_seq": 1, "mode": "drive"},
         {"cmd_id": "c6", "line": "press #1", "frame_seq": 1, "mode": "dry-run", "element": {"table": "t1", "n": 1}},
+        {"cmd_id": "c7", "line": "point \"the button\"", "frame_seq": 1, "mode": "dry-run"},
+        {"cmd_id": "c8", "line": "wait 10", "frame_seq": 1, "mode": "dry-run"},
     ]));
+    assert_eq!(r[0]["ok"], json!(true));
+    assert_eq!(r[0]["status"], json!("unverified"));
+    assert!(r[0].get("error").is_none());
     assert_eq!(r[0]["observed"]["via"], json!("dry-run"));
     assert_eq!(r[0]["observed"]["planned"], json!(["mouse_move 640.5 360.5", "mouse_down left", "mouse_up left"]));
+    assert_eq!(r[1]["status"], json!("unverified"));
     assert_eq!(r[1]["observed"]["planned"], json!(["unicode 5 chars"]));
     assert_eq!(r[2]["observed"]["via"], json!("noop"));
+    assert_eq!(r[2]["status"], json!("succeeded"));
     assert_eq!(r[3]["error"], json!("no_frame_mapping"));
+    assert!(r[3].get("status").is_none());
     assert!(r[4]["error"].as_str().unwrap().starts_with("bad_command: mode drive"));
+    assert!(r[4].get("status").is_none());
     assert_eq!(r[5]["error"], json!("no_target_app"));
+    assert_eq!(r[6]["ok"], json!(true));
+    assert_eq!(r[6]["observed"]["via"], json!("noop"));
+    assert_eq!(r[6]["status"], json!("accepted"));
+    assert!(r[6].get("error").is_none());
+    assert_eq!(r[7]["status"], json!("succeeded"));
     assert!(h.posted.borrow().is_empty(), "dry-run never posts");
     assert!(h.ax_reads.borrow().is_empty(), "no app is read without a target");
 }
@@ -139,18 +153,40 @@ fn private_background_session_acts_on_the_target_without_the_pointer() {
         {"cmd_id": "c4", "line": "press #1", "frame_seq": 2, "mode": "background", "element": {"table": "t9", "n": 1}},
         {"cmd_id": "c5", "line": "click 10 10", "frame_seq": 2, "mode": "background"},
     ]));
+    assert_eq!(r[0]["ok"], json!(true));
+    assert_eq!(r[0]["status"], json!("succeeded"));
     assert_eq!(r[0]["observed"]["via"], json!("ax-press"));
+    assert_eq!(r[1]["status"], json!("succeeded"));
     assert_eq!(r[1]["observed"]["via"], json!("ax-insert"));
     assert_eq!(r[2]["error"], json!("element_disabled"));
+    assert!(r[2].get("status").is_none());
     assert_eq!(r[3]["error"], json!("stale_target"));
-    assert_eq!(r[4]["observed"]["via"], json!("pid-events"));
+    assert!(r[3].get("status").is_none());
+    assert_eq!(r[4]["ok"], json!(false));
+    assert_eq!(r[4]["error"], json!("bad_command: background acts only through accessibility"));
+    assert!(r[4].get("status").is_none());
     assert_eq!(h.acted.borrow().len(), 2);
-    assert!(h.posted.borrow().iter().all(|(m, _)| *m == Mode::Background));
+    assert!(h.posted.borrow().is_empty(), "background does not call Input::post");
 
     // The element moved: the old table no longer holds.
     h.tree.borrow_mut()[0].rect = [10, 10, 80, 30];
     let r = command(&mut brain, &mut c, json!([{"cmd_id": "c6", "line": "press #1", "frame_seq": 2, "mode": "background", "element": el(1)}]));
     assert_eq!(r[0]["error"], json!("stale_target"));
+    // The element is back, but act itself fails: still no Input::post.
+    h.tree.borrow_mut()[0].rect = [600, 300, 80, 30];
+    *h.fail_act.borrow_mut() = true;
+    let r = command(&mut brain, &mut c, json!([{"cmd_id": "c7", "line": "press #1", "frame_seq": 2, "mode": "background", "element": el(1)}]));
+    assert_eq!(r[0]["ok"], json!(false));
+    assert_eq!(r[0]["error"], json!("no_pattern"));
+    assert!(r[0].get("status").is_none());
+    assert!(h.posted.borrow().is_empty(), "a failed act is not retried through Input::post");
+    *h.fail_act.borrow_mut() = false;
+    *h.act_error.borrow_mut() = Some("unverified".into());
+    let r = command(&mut brain, &mut c, json!([{"cmd_id": "c8", "line": "press #1", "frame_seq": 2, "mode": "background", "element": el(1)}]));
+    assert_eq!(r[0]["ok"], json!(true));
+    assert_eq!(r[0]["status"], json!("unverified"));
+    assert!(r[0].get("error").is_none());
+    assert!(h.posted.borrow().is_empty(), "unverified act is not retried through Input::post");
     // Queries answer with the target's elements only.
     brain.say("ax.query", json!({"query_id": "q1"}));
     c.pump(T).unwrap();
@@ -188,6 +224,23 @@ fn escape_twice_nacks_and_stops_every_later_command() {
     assert_eq!(r[0]["ok"], json!(false));
     assert!(h.posted.borrow().is_empty());
     assert!(!c.capture_once().unwrap());
+}
+
+#[test]
+fn drive_mode_still_posts_system_input() {
+    let (mut c, mut brain, h) = session(Mode::Drive, true);
+    c.cfg.drive_consent = true;
+    assert!(c.capture_once().unwrap());
+    while !brain.idle() {}
+    let r = command(&mut brain, &mut c, json!([
+        {"cmd_id": "c1", "line": "click 10 10", "frame_seq": 1, "mode": "drive"},
+    ]));
+    assert_eq!(r[0]["ok"], json!(true));
+    assert_eq!(r[0]["observed"]["via"], json!("hid-events"));
+    assert_eq!(r[0]["status"], json!("unverified"));
+    assert!(r[0].get("error").is_none());
+    let posted = h.posted.borrow();
+    assert!(posted.iter().all(|(m, _)| *m == Mode::Drive) && !posted.is_empty());
 }
 
 #[test]

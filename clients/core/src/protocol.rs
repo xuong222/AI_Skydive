@@ -140,6 +140,17 @@ pub struct FrameMeta {
     pub windows: Option<u32>,
 }
 
+/// Completion outcome on `computer.command.results`. Absent on older clients
+/// and on explicit failures. `accepted` is only a preliminary ack; this client
+/// answers after the action finishes, so it sends `succeeded` or `unverified`.
+#[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum CommandStatus {
+    Accepted,
+    Succeeded,
+    Unverified,
+}
+
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
 pub struct CommandResult {
     pub cmd_id: String,
@@ -149,6 +160,10 @@ pub struct CommandResult {
     pub error: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub observed: Option<Value>,
+    /// Omitted when the client has no completion outcome to add. Present only
+    /// with `ok: true` and no `error`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub status: Option<CommandStatus>,
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
@@ -377,6 +392,7 @@ pub fn encode(kind: &str, session: Option<&str>, ts: f64, id: u64, data: &impl S
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::json;
 
     #[test]
     fn modes_use_wire_names() {
@@ -397,6 +413,20 @@ mod tests {
             }
             other => panic!("{other:?}"),
         }
+        let accepted = CommandResult {
+            cmd_id: "0003".into(),
+            ok: true,
+            at: 1.5,
+            error: None,
+            observed: None,
+            status: Some(CommandStatus::Accepted),
+        };
+        let wire = serde_json::to_value(&accepted).unwrap();
+        assert_eq!(wire["ok"], json!(true));
+        assert_eq!(wire["status"], json!("accepted"));
+        assert!(wire.get("error").is_none());
+        let omitted = CommandResult { status: None, ok: false, error: Some("stale_target".into()), ..accepted };
+        assert!(serde_json::to_value(&omitted).unwrap().get("status").is_none());
         assert!(BrainEvent::parse(r#"{"type":"nope","data":{}}"#).is_err());
         assert_eq!(
             BrainEvent::parse(r#"{"type":"clock.report","data":{"cmd_id":"c"}}"#).unwrap(),

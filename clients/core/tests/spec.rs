@@ -81,7 +81,7 @@ fn client_payloads_fit_the_spec() {
     });
     keys_fit(&s, "FrameMeta", &FrameMeta { seq: 1, width: 2, height: 3, display: 1, scale: 1.0, changed_rect: Some(vec![]), region: Some([0.0; 4]), windows: Some(1) });
     keys_fit(&s, "CommandResults", &CommandResults { results: vec![] });
-    keys_fit(&s, "CommandResult", &CommandResult { cmd_id: "c".into(), ok: false, at: 1.0, error: Some("stale_target".into()), observed: Some(json!({})) });
+    keys_fit(&s, "CommandResult", &CommandResult { cmd_id: "c".into(), ok: false, at: 1.0, error: Some("stale_target".into()), observed: Some(json!({})), status: None });
     keys_fit(&s, "InputNack", &InputNack { scope: NackScope::Escape, cmd_ids: vec![], released: vec![] });
     keys_fit(&s, "ConfirmReply", &ConfirmReply { confirm_id: "c".into(), approved: false });
     keys_fit(&s, "ClientState", &ClientState { held: vec![], frontmost_app: None, pointer: Point { x: 1.0, y: 2.0 }, drive_consent: Some(false) });
