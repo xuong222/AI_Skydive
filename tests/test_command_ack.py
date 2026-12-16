@@ -66,3 +66,10 @@ def test_only_succeeded_or_omitted_ok_finishes_a_delivered_command():
 
     failed, result = _run({"cmd_id": "c_000000000001", "ok": False, "at": 2.0, "error": "stale_target"})
     assert failed.acted == [] and result.posted_t is None and result.error == "stale_target"
+
+    planned = _Session({"cmd_id": "c_000000000001", "ok": True, "at": 1.0, "status": "unverified"})
+    planned.mode = "dry-run"
+    planned.frame = Frame(b"jpg", 100, 80, planned.clock.now(), seq=3)
+    planned.ring = planned
+    result = asyncio.run(WireSink(planned).execute(parse_line("click 10 20", width=100, height=80), planned.frame))
+    assert planned.acted == [] and result.error is None and result.posted_t is not None

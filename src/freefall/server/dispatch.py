@@ -172,9 +172,12 @@ class WireSink(Executor):
         # status omitted: ok true still means the command finished (older clients).
         # succeeded is the only explicit outcome that finishes the step.
         # accepted / unverified were delivered, but the action is not done and
-        # its side effects are not recorded.
+        # its side effects are not recorded. A dry-run plan is unverified
+        # because nothing was injected; that is the whole script, not a failure.
         status = reply.get("status")
         if status in ("accepted", "unverified"):
+            if s.mode == "dry-run" and status == "unverified":
+                return ExecResult(cmd, posted_t=s.clock.now())
             return ExecResult(cmd, error=status)
         if cmd.verb in MUTATING:
             s.acted.append((s.clock.now(), cmd.verb, cmd.raw))

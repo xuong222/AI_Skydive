@@ -345,7 +345,7 @@ mod tests {
 
     #[test]
     fn control_ids_are_distinct_and_nonzero() {
-        let mut ids = [ID_BUTTON, ID_TEXT, ID_PASSWORD, ID_TEXT_LABEL, ID_PASSWORD_LABEL];
+        let mut ids = vec![ID_BUTTON, ID_TEXT, ID_PASSWORD, ID_TEXT_LABEL, ID_PASSWORD_LABEL];
         assert!(ids.iter().all(|id| *id > 0 && *id <= 0xffff));
         ids.sort_unstable();
         ids.dedup();

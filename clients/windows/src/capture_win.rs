@@ -24,7 +24,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
-use freefall_client_core::backend::{Capture, Frame};
+use freefall_client_core::backend::{Capture, FoundApp, Frame};
 use freefall_client_core::privacy::{CapturePlan, ProcessProbe, TargetBinding, WindowInfo};
 use freefall_client_core::protocol::DisplayInfo;
 use windows::Foundation::TypedEventHandler;
@@ -398,16 +398,6 @@ fn bounds(rect: Rect) -> [f64; 4] {
     rect.map(f64::from)
 }
 
-/// An app named for a local Private-mode capture. main's `Capture` trait has
-/// no `find_app` and no `FoundApp`; the session runner still binds `--private`
-/// itself. `snap` uses this.
-#[derive(Debug, Clone, PartialEq)]
-pub struct FoundApp {
-    pub binding: TargetBinding,
-    pub display: u32,
-    pub name: String,
-}
-
 /// The capture backend for Windows.
 pub struct WinCapture {
     gpu: Gpu,
@@ -512,8 +502,11 @@ impl WinCapture {
         Ok(capture::downscale(canvas, capture::MAX_EDGE))
     }
 
+}
+
+impl Capture for WinCapture {
     /// The on-screen app a pid or an executable name refers to.
-    pub fn find_app(&self, name: &str) -> Option<FoundApp> {
+    fn find_app(&self, name: &str) -> Option<FoundApp> {
         let windows = capture::capturable(&wnd::list(), &self.refused.borrow());
         let (binding, exe) = wnd::resolve(&windows, name, &proc::image_path)?;
         let front = windows.iter().find(|w| w.info.owner == binding && w.info.on_screen)?;
@@ -521,9 +514,7 @@ impl WinCapture {
         // The brain is told the executable's name, also when a pid was typed.
         Some(FoundApp { binding, display, name: if exe.is_empty() { name.to_string() } else { exe } })
     }
-}
 
-impl Capture for WinCapture {
     fn displays(&self) -> Vec<DisplayInfo> {
         capture::number(monitors())
             .into_iter()
@@ -554,11 +545,16 @@ impl Capture for WinCapture {
     fn grab(&mut self, display: u32, plan: &CapturePlan) -> Result<Frame, String> {
         let region = capture::to_px(plan.region).ok_or("capture: nothing to capture in that area")?;
         let (frame, owner) = if let Some(keep) = &plan.keep {
-            // No `plan.target` on main. The listing `windows` just stored is
-            // the one the plan was made from; the keep rectangles belong to
-            // exactly one process, or this frame is not taken.
-            let bounds = self.display_bounds(display).ok_or("capture: unknown display")?;
-            let target = capture::owner_of_keep(&self.listing.borrow(), bounds, keep)?;
+            // Private mode names the process. Rectangles alone cannot tell two
+            // maximized windows apart, so a plan that carries `target` is not
+            // guessed again. A plan without one still has to match one owner.
+            let target = match plan.target {
+                Some(target) => target,
+                None => {
+                    let bounds = self.display_bounds(display).ok_or("capture: unknown display")?;
+                    capture::owner_of_keep(&self.listing.borrow(), bounds, keep)?
+                }
+            };
             (self.private(display, region, keep, target)?, Some(target))
         } else {
             (self.full_screen(display, region)?, None)

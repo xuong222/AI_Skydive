@@ -302,6 +302,7 @@ impl Held {
         self.keys.is_empty() && self.buttons.is_empty()
     }
 
+    #[cfg(test)]
     fn names(&self) -> Vec<String> {
         self.keys.iter().map(|k| k.name.clone()).collect()
     }

@@ -18,9 +18,8 @@
 //!   the bound process, drawn on black at their screen positions, so a window
 //!   of another app lying on top is never in a frame; no window, no frame.
 //!   Built.
-//! - input: SendInput ([`keys`]) only in drive mode. Not built yet: pointer
-//!   and keyboard events are refused, so the client runs in dry-run, or in
-//!   background mode with what UI Automation can do.
+//! - input: SendInput ([`keys`]) only in drive mode. Background actions stay
+//!   on UI Automation. Dry-run and background never reach SendInput.
 //!
 //! `freefall-windows windows`, `elements <app>` and `snap` show what the
 //! built parts read on this machine; they send nothing.
@@ -36,34 +35,22 @@ pub mod uia;
 pub mod uia_win;
 pub mod wnd;
 
-use freefall_client_core::backend::{Backends, Input};
-use freefall_client_core::plan::PlannedEvent;
-use freefall_client_core::privacy::TargetBinding;
+use freefall_client_core::backend::Backends;
+#[cfg(test)]
+use freefall_client_core::backend::Input;
+#[cfg(test)]
 use freefall_client_core::protocol::Mode;
 
 pub const CLIENT_NAME: &str = "freefall-windows/0.1";
 
-/// Stands in until the input backend exists: it posts nothing and says so,
-/// so a pointer or keyboard command fails instead of seeming to work.
-pub struct NoInput;
-
-impl Input for NoInput {
-    fn name(&self) -> &'static str {
-        "none"
-    }
-    fn post(&mut self, _events: &[PlannedEvent], _mode: Mode, _target: Option<TargetBinding>) -> Result<&'static str, String> {
-        Err("the Windows input backend is not built yet: no pointer or keyboard event was posted".into())
-    }
-}
-
-/// The Windows backends: capture, UI Automation and process identity. Input
-/// is not built yet ([`NoInput`]).
+/// Capture, UI Automation, process identity, and drive-mode SendInput.
+/// Background input is not posted here: the session calls `Accessibility::act`.
 #[cfg(windows)]
 pub fn real_backends() -> Result<Backends, String> {
     Ok(Backends {
         capture: Box::new(capture_win::WinCapture::new()?),
         ax: Box::new(uia_win::UiaAccessibility::new()?),
-        input: Box::new(NoInput),
+        input: Box::new(keys::DriveInput::new()),
         probe: Box::new(proc::WinProbe),
     })
 }
@@ -78,11 +65,10 @@ mod tests {
     use super::*;
 
     #[test]
-    fn nothing_is_posted_until_the_input_backend_exists() {
-        let mut input = NoInput;
-        assert_eq!(input.name(), "none");
-        for mode in [Mode::Background, Mode::Drive] {
-            assert!(input.post(&[], mode, None).unwrap_err().contains("not built yet"));
-        }
+    fn drive_input_is_wired_and_refuses_background() {
+        let mut input = keys::DriveInput::new();
+        assert_eq!(input.name(), "sendinput");
+        assert!(input.post(&[], Mode::DryRun, None).unwrap_err().contains("dry-run"));
+        assert!(input.post(&[], Mode::Background, None).unwrap_err().contains("accessibility"));
     }
 }

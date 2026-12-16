@@ -1,7 +1,6 @@
 """CommandResult status rules on the frozen wire schema.
 
-Loads ``D:\\xiangmu\\AI_Skydive.work\\protocol\\protocol\\freefall-protocol.v1.json``
-by that absolute path (branch ``port/protocol``). Does not import the brain,
+Loads ``protocol/freefall-protocol.v1.json`` next to this repo. Does not import the brain,
 the server, or a Windows client.
 
 The schema's ``status`` enum and ``description`` are the contract:
@@ -21,7 +20,7 @@ from pathlib import Path
 
 from jsonschema import Draft202012Validator
 
-SCHEMA_PATH = Path(r"D:\xiangmu\AI_Skydive.work\protocol\protocol\freefall-protocol.v1.json")
+SCHEMA_PATH = Path(__file__).resolve().parents[1] / "protocol" / "freefall-protocol.v1.json"
 
 STATUS_ENUM = ["accepted", "succeeded", "unverified"]
 
