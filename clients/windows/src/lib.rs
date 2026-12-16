@@ -21,8 +21,9 @@
 //! - input: SendInput ([`keys`]) only in drive mode. Background actions stay
 //!   on UI Automation. Dry-run and background never reach SendInput.
 //!
-//! `freefall-windows windows`, `elements <app>` and `snap` show what the
-//! built parts read on this machine; they send nothing.
+//! `freefall-windows windows`, `elements <app>`, `snap` and `act` show what
+//! the built parts read on this machine. `act` presses and types through UI
+//! Automation only. They send nothing.
 
 pub mod capture;
 #[cfg(windows)]
