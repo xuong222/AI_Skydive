@@ -6,12 +6,16 @@ line). People with a ChatGPT plan can then run Freefall without an API key.
 
 What Freefall does and does not do here:
 
-- It finds `codex` in the usual install folders, then absolute PATH folders
-  (never empty, relative or current-folder entries), or takes an absolute
-  `codex_bin` / FREEFALL_CODEX_BIN. The file and its folder must be owned by
-  root or the user and not writable by others. It never installs or downloads
-  it, and every Codex command runs with that one path, a trimmed environment
-  (no API keys) and the home or an empty folder as working folder.
+- It finds `codex` (on Windows, `codex.exe` first) in the usual install
+  folders, including `%USERPROFILE%\\AppData\\Local\\OpenAI\\Codex\\bin\\<build>`,
+  then absolute PATH folders (never empty, relative or current-folder entries),
+  or takes an absolute `codex_bin` / FREEFALL_CODEX_BIN. The file and its folder must be owned by
+  root or the user and not writable by others. On Windows there is no uid and
+  stat mode bits are not an ACL, so the named file, its folder, every symlink
+  or junction on that path, and the resolved target must be owned by the
+  current user (owner SID). It never installs or downloads it, and every
+  Codex command runs with that one path, a trimmed environment (no API keys)
+  and the home or an empty folder as working folder.
 - It never reads, copies or forwards the user's Codex credentials. It only
   runs the CLI, which signs in by itself; sign-in state comes from the
   protocol's `account/read` (account type and plan, no token) or from
@@ -40,6 +44,7 @@ import json
 import os
 import re
 import subprocess
+import sys
 from collections import deque
 from glob import glob
 from pathlib import Path
@@ -103,6 +108,15 @@ _V2_APPROVALS = {"item/commandExecution/requestApproval", "item/fileChange/reque
 SIGN_IN_HINT = "Run `codex login` in Terminal and choose Sign in with ChatGPT."
 INSTALL_HINT = ("Freefall could not find a trusted Codex CLI. Install it yourself (see developers.openai.com/codex), "
                 "run `codex login`, or set codex_bin / FREEFALL_CODEX_BIN to its absolute path.")
+NOT_OWNED_HINT = (
+    "Freefall will not run this Codex CLI because your user account does not own the file or its folder. "
+    "Install Codex yourself (see developers.openai.com/codex), or set codex_bin / FREEFALL_CODEX_BIN "
+    "to an absolute path you own."
+)
+_OWNERSHIP_UNAVAILABLE = (
+    "Freefall could not find a trusted Codex CLI because file ownership checks "
+    "are unavailable on this platform. Choose another provider."
+)
 
 
 # ------------------------------------------------------------------ finding the CLI
@@ -112,40 +126,275 @@ _TRUSTED_GIDS = {0, 80}  # wheel, admin
 _SYSTEM_PATH = ["/usr/bin", "/bin", "/usr/sbin", "/sbin"]
 
 
+def _cli_names() -> tuple[str, ...]:
+    """File names to try in one folder. Windows installs `codex.exe`; a bare
+    `codex` is still accepted so an explicit layout without the suffix works."""
+    if sys.platform == "win32":
+        return ("codex.exe", "codex")
+    return ("codex",)
+
+
+def _windows_codex_dirs(home: Path) -> list[str]:
+    """Windows Codex app builds, newest first, then the bin folder and npm's folder.
+
+    The desktop install puts `codex.exe` in
+    `%USERPROFILE%\\AppData\\Local\\OpenAI\\Codex\\bin\\<build>\\`. A `.cmd`
+    shim in the npm folder is not launched from here: CreateProcess cannot
+    run a batch file, and this code does not go through `shell=True`.
+    """
+    if sys.platform != "win32":
+        return []
+    out: list[str] = []
+    base = home / "AppData" / "Local" / "OpenAI" / "Codex" / "bin"
+
+    def mtime(path: Path) -> float:
+        try:
+            return path.stat().st_mtime
+        except OSError:
+            return 0.0
+
+    try:
+        versions = [p for p in base.iterdir() if p.is_dir()]
+    except OSError:
+        versions = []
+    versions.sort(key=mtime, reverse=True)
+    out.extend(str(p) for p in versions)
+    out.append(str(base))
+    out.append(str(home / "AppData" / "Roaming" / "npm"))
+    return out
+
+
 def _candidate_dirs(home: Path) -> list[str]:
     """Where `codex` usually lives. Searched before PATH, so an earlier PATH
     folder cannot shadow a normal install."""
     dirs = [str(home / ".local/bin"), "/opt/homebrew/bin", "/usr/local/bin", str(home / ".npm-global/bin"),
             str(home / ".bun/bin"), str(home / ".volta/bin"), str(home / ".cargo/bin")]
     dirs += sorted(glob(str(home / ".nvm/versions/node/*/bin")), reverse=True)
+    dirs += _windows_codex_dirs(home)
     return dirs
 
 
 def ownership_issue() -> str | None:
-    """Windows needs a native ownership check before we can trust a CLI."""
-    if not hasattr(os, "getuid"):
-        return ("Freefall could not find a trusted Codex CLI because file ownership checks "
-                "are unavailable on this platform. Choose another provider.")
-    return None
+    """A message when this platform cannot tell who owns a file, else None.
+
+    POSIX has a uid. Windows compares the owner SID with the current user.
+    Anything else stays refused: a path we cannot check is not trusted.
+    """
+    if sys.platform == "win32" or hasattr(os, "getuid"):
+        return None
+    return _OWNERSHIP_UNAVAILABLE
+
+
+def owner_is_trusted(owner: int | str | None, current: int | str | None) -> bool:
+    """Whether `owner` may supply the Codex CLI for the process identity `current`.
+
+    POSIX uids: root (0) or this process. Windows SID strings: an exact match
+    with the current user. A missing identity, or a uid mixed with a SID, is
+    refused. Mode bits are a separate POSIX check in `_safe_owner`.
+    """
+    if isinstance(owner, bool) or isinstance(current, bool):
+        return False  # bool is an int subclass, and it is not a uid
+    if isinstance(owner, int) and isinstance(current, int):
+        return owner in (0, current)
+    if isinstance(owner, str) and isinstance(current, str):
+        return bool(owner) and owner == current
+    return False
+
+
+def _security_apis():
+    """advapi32/kernel32 with the calls that read an owner SID. Loaded once.
+
+    ctypes only: no shell, and nothing here runs until a Windows check asks.
+    """
+    ready = getattr(_security_apis, "ready", None)
+    if ready:
+        return ready
+    import ctypes
+    from ctypes import wintypes
+
+    adv = ctypes.WinDLL("advapi32", use_last_error=True)
+    kern = ctypes.WinDLL("kernel32", use_last_error=True)
+    adv.GetNamedSecurityInfoW.argtypes = [
+        wintypes.LPCWSTR, ctypes.c_int, wintypes.DWORD,
+        ctypes.POINTER(ctypes.c_void_p), ctypes.POINTER(ctypes.c_void_p),
+        ctypes.POINTER(ctypes.c_void_p), ctypes.POINTER(ctypes.c_void_p),
+        ctypes.POINTER(ctypes.c_void_p),
+    ]
+    adv.GetNamedSecurityInfoW.restype = wintypes.DWORD
+    adv.ConvertSidToStringSidW.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_void_p)]
+    adv.ConvertSidToStringSidW.restype = wintypes.BOOL
+    adv.OpenProcessToken.argtypes = [wintypes.HANDLE, wintypes.DWORD, ctypes.POINTER(wintypes.HANDLE)]
+    adv.OpenProcessToken.restype = wintypes.BOOL
+    adv.GetTokenInformation.argtypes = [
+        wintypes.HANDLE, ctypes.c_int, ctypes.c_void_p, wintypes.DWORD, ctypes.POINTER(wintypes.DWORD),
+    ]
+    adv.GetTokenInformation.restype = wintypes.BOOL
+    kern.LocalFree.argtypes = [ctypes.c_void_p]
+    kern.LocalFree.restype = ctypes.c_void_p
+    kern.CloseHandle.argtypes = [wintypes.HANDLE]
+    kern.CloseHandle.restype = wintypes.BOOL
+    kern.GetCurrentProcess.restype = wintypes.HANDLE
+
+    class _SidAndAttributes(ctypes.Structure):
+        _fields_ = [("Sid", ctypes.c_void_p), ("Attributes", wintypes.DWORD)]
+
+    class _TokenUser(ctypes.Structure):
+        _fields_ = [("User", _SidAndAttributes)]
+
+    def sid_string(sid) -> str | None:
+        raw = ctypes.c_void_p()
+        if not sid or not adv.ConvertSidToStringSidW(sid, ctypes.byref(raw)) or not raw.value:
+            return None
+        try:
+            return ctypes.wstring_at(raw.value)
+        finally:
+            kern.LocalFree(raw)
+
+    ready = (adv, kern, _TokenUser, sid_string)
+    _security_apis.ready = ready
+    return ready
+
+
+def _owner_sid(path: Path) -> str | None:
+    """Owner SID of the final object at `path`, or None when Windows cannot report it.
+
+    A symlink or junction at the end of the path is not followed: the SID is
+    the link's, not the target's. Links earlier in the path are traversed to
+    reach that object, so callers check those links too. A missing file or an
+    unreadable security descriptor is None, which the trust check refuses.
+    """
+    try:
+        adv, kern, _token_user, sid_string = _security_apis()
+        import ctypes
+        owner = ctypes.c_void_p()
+        descriptor = ctypes.c_void_p()
+        # SE_FILE_OBJECT = 1, OWNER_SECURITY_INFORMATION = 1.
+        status = adv.GetNamedSecurityInfoW(
+            os.fspath(path), 1, 1, ctypes.byref(owner), None, None, None, ctypes.byref(descriptor),
+        )
+        if status != 0 or not owner.value:
+            if descriptor.value:
+                kern.LocalFree(descriptor)
+            return None
+        try:
+            return sid_string(owner)
+        finally:
+            kern.LocalFree(descriptor)
+    except OSError:
+        return None
+
+
+def _current_sid() -> str | None:
+    """SID of the user this process is running as, or None."""
+    try:
+        adv, kern, token_user, sid_string = _security_apis()
+        import ctypes
+        from ctypes import wintypes
+        token = wintypes.HANDLE()
+        # TOKEN_QUERY = 0x0008, TokenUser = 1.
+        if not adv.OpenProcessToken(kern.GetCurrentProcess(), 0x0008, ctypes.byref(token)):
+            return None
+        try:
+            needed = wintypes.DWORD(0)
+            adv.GetTokenInformation(token, 1, None, 0, ctypes.byref(needed))
+            if not needed.value:
+                return None
+            buf = ctypes.create_string_buffer(needed.value)
+            if not adv.GetTokenInformation(token, 1, buf, needed.value, ctypes.byref(needed)):
+                return None
+            user = ctypes.cast(buf, ctypes.POINTER(token_user)).contents
+            return sid_string(user.User.Sid)
+        finally:
+            kern.CloseHandle(token)
+    except OSError:
+        return None
+
+
+# FILE_ATTRIBUTE_REPARSE_POINT. A symlink or junction has its own owner, which
+# is not the owner of the directory it points at.
+_FILE_ATTRIBUTE_REPARSE_POINT = 0x400
+
+
+def _reparse_points(path: Path) -> list[Path]:
+    """Symlinks and junctions at `path` or on a parent of `path`.
+
+    An ancestor that cannot be classified is included so the owner check fails
+    closed instead of skipping a link.
+    """
+    found: list[Path] = []
+    for item in (path, *path.parents):
+        try:
+            flags = getattr(os.lstat(item), "st_file_attributes", 0) or 0
+        except OSError:
+            found.append(item)
+            continue
+        if flags & _FILE_ATTRIBUTE_REPARSE_POINT:
+            found.append(item)
+    return found
+
+
+def _windows_owned(path: Path) -> bool:
+    """True when this user owns `path` and the place a link there resolves to.
+
+    `GetNamedSecurityInfo` reports the link, not the target. Trusting the link
+    alone would accept a junction this user owns that points at a folder they
+    do not. Trusting only the target would accept a link someone else owns.
+    """
+    current = _current_sid()
+    if not owner_is_trusted(_owner_sid(path), current):
+        return False
+    for link in _reparse_points(path):
+        if link != path and not owner_is_trusted(_owner_sid(link), current):
+            return False
+    try:
+        real = path.resolve(strict=True)
+    except (OSError, RuntimeError):
+        return False
+    if real != path and not owner_is_trusted(_owner_sid(real), current):
+        return False
+    return True
 
 
 def _safe_owner(path: Path) -> bool:
-    """Owned by root or this user, not writable by others (or by a group that is not wheel/admin)."""
+    """Owned by root or this user, not writable by others (or by a group that is not wheel/admin).
+
+    Windows `stat` reports uid 0 and mode 0666 for an ordinary file, so those
+    bits are not an ownership check. There the owner SID of this object, of
+    every symlink or junction above it, and of the resolved target must be the
+    current user's SID. POSIX keeps the uid and mode-bit rule unchanged.
+    """
     if ownership_issue():
         return False
+    if sys.platform == "win32":
+        return _windows_owned(path)
     try:
         st = path.stat()
     except OSError:
         return False
-    if st.st_uid not in (0, os.getuid()) or st.st_mode & 0o002:
+    if not owner_is_trusted(st.st_uid, os.getuid()) or st.st_mode & 0o002:
         return False
     return not (st.st_mode & 0o020) or st.st_gid in _TRUSTED_GIDS
+
+
+def _ownership_targets(p: Path, real: Path) -> set[Path]:
+    """Objects that must be trusted before `p` may be run.
+
+    POSIX checks the folder, the resolved file, and the resolved folder.
+    Windows also checks `p` itself. Resolving a symlink would hide the link,
+    and that link has an owner of its own.
+    """
+    targets = {p.parent, real, real.parent}
+    if sys.platform == "win32":
+        targets.add(p)
+    return targets
 
 
 def trusted_executable(path: str | Path) -> str | None:
     """`path` itself (absolute, unresolved) when it is an executable file that
     nobody but root, admins or this user can replace: the file, its folder,
-    and the file and folder a symlink points to. Else None."""
+    and the file and folder a symlink points to. On Windows the named path is
+    checked too, because a symlink's owner is not the target's, and "this
+    user" is the process's owner SID. Else None."""
     p = Path(path)
     if not p.is_absolute():
         return None
@@ -155,8 +404,40 @@ def trusted_executable(path: str | Path) -> str | None:
         return None
     if not real.is_file() or not os.access(real, os.X_OK):
         return None
-    if all(_safe_owner(x) for x in {p.parent, real, real.parent}):
+    if all(_safe_owner(x) for x in _ownership_targets(p, real)):
         return str(p)
+    return None
+
+
+def _explicit_codex(config: Any, env: dict[str, str]) -> str:
+    return (getattr(config, "codex_bin", "") or env.get("FREEFALL_CODEX_BIN") or "").strip()
+
+
+def not_owned_message(config: Any = None, env: dict[str, str] | None = None) -> str | None:
+    """Actionable refusal when an explicit Codex path exists but this user does not own it.
+
+    None when the platform cannot check, the path is missing or relative, the
+    path is trusted, or it failed a POSIX mode-bit check (that case keeps the
+    install hint). Windows has no mode bits that mean "others can write".
+    """
+    if sys.platform != "win32" or ownership_issue():
+        return None
+    env = os.environ if env is None else env
+    explicit = _explicit_codex(config, env)
+    if not explicit:
+        return None
+    path = os.path.expanduser(explicit)
+    if not os.path.isabs(path):
+        return None
+    p = Path(path)
+    try:
+        real = p.resolve(strict=True)
+    except (OSError, RuntimeError):
+        return None
+    if not real.is_file() or trusted_executable(p):
+        return None
+    if any(not _safe_owner(item) for item in _ownership_targets(p, real)):
+        return NOT_OWNED_HINT
     return None
 
 
@@ -181,12 +462,13 @@ def find_codex(config: Any = None, env: dict[str, str] | None = None, home: Path
     a trusted executable, and nothing else is tried. Otherwise the usual install
     folders come first, then absolute PATH folders (empty, relative and
     current-folder entries are skipped). Every candidate must pass
-    `trusted_executable`. Callers keep the returned path and use it for every
+    `trusted_executable`. On Windows that is the owner-SID check, and it does
+    not need `os.getuid`. Callers keep the returned path and use it for every
     Codex command they run."""
     if ownership_issue():
         return None
     env = os.environ if env is None else env
-    explicit = (getattr(config, "codex_bin", "") or env.get("FREEFALL_CODEX_BIN") or "").strip()
+    explicit = _explicit_codex(config, env)
     if explicit:
         p = os.path.expanduser(explicit)
         return trusted_executable(p) if os.path.isabs(p) else None
@@ -195,9 +477,10 @@ def find_codex(config: Any = None, env: dict[str, str] | None = None, home: Path
         if folder in seen or not _safe_owner(Path(folder)):
             continue
         seen.add(folder)
-        found = trusted_executable(os.path.join(folder, "codex"))
-        if found:
-            return found
+        for name in _cli_names():
+            found = trusted_executable(os.path.join(folder, name))
+            if found:
+                return found
     return None
 
 
@@ -224,13 +507,31 @@ def child_env(codex: str, env: dict[str, str] | None = None, home: Path | None =
     return out
 
 
+def _popen_kwargs() -> dict[str, int]:
+    """Hide the console window when the parent is not a console app.
+
+    Stdio is piped or discarded, so the child does not need its own console.
+    `shell=True` is never used: arguments stay a list.
+    """
+    if sys.platform != "win32":
+        return {}
+    return {"creationflags": subprocess.CREATE_NO_WINDOW}
+
+
 def _run(argv: list[str], timeout: float = 15) -> subprocess.CompletedProcess | None:
     """Run a Codex CLI command: trimmed environment, home folder as the working
-    folder (no project config from wherever the brain was started)."""
+    folder (no project config from wherever the brain was started).
+
+    Codex writes UTF-8. On a Chinese Windows locale, `text=True` decodes with
+    GBK and a non-GBK byte makes the reader thread drop the whole stdout, so
+    `mcp list --json` looks empty and the launch fails closed."""
     try:
-        return subprocess.run(argv, capture_output=True, text=True, timeout=timeout, stdin=subprocess.DEVNULL,
-                              env=child_env(argv[0]), cwd=str(Path.home()))
-    except (OSError, subprocess.SubprocessError):
+        return subprocess.run(
+            argv, capture_output=True, text=True, encoding="utf-8", errors="strict",
+            timeout=timeout, stdin=subprocess.DEVNULL, env=child_env(argv[0]), cwd=str(Path.home()),
+            **_popen_kwargs(),
+        )
+    except (OSError, subprocess.SubprocessError, UnicodeError):
         return None
 
 
@@ -381,10 +682,10 @@ class ProcessTransport(Transport):
         try:
             self.proc = await asyncio.create_subprocess_exec(
                 *self.argv, cwd=self.cwd, env=self.env, stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE,
-                stderr=asyncio.subprocess.PIPE, limit=32 * 1024 * 1024,
+                stderr=asyncio.subprocess.PIPE, limit=32 * 1024 * 1024, **_popen_kwargs(),
             )
-        except OSError as exc:
-            raise ProviderError(f"could not start the Codex CLI ({exc.strerror or exc})") from exc
+        except (OSError, NotImplementedError) as exc:
+            raise ProviderError(f"could not start the Codex CLI ({getattr(exc, 'strerror', None) or exc})") from exc
         _LIVE_PIDS.add(self.proc.pid)
         self._err_task = asyncio.create_task(self._drain_stderr())
 
@@ -425,20 +726,34 @@ class ProcessTransport(Transport):
         p = self.proc
         if p is None:
             return
-        if p.returncode is None:
-            try:
-                if p.stdin and not p.stdin.is_closing():
-                    p.stdin.close()
-                await asyncio.wait_for(p.wait(), 2)
-            except (asyncio.TimeoutError, ProcessLookupError, OSError):
+        try:
+            if p.returncode is None:
                 try:
-                    p.kill()
-                    await p.wait()
-                except ProcessLookupError:
+                    if p.stdin and not p.stdin.is_closing():
+                        p.stdin.close()
+                except OSError:
                     pass
-        _LIVE_PIDS.discard(p.pid)
-        if self._err_task:
-            self._err_task.cancel()
+                try:
+                    await asyncio.wait_for(p.wait(), 2)
+                except (asyncio.TimeoutError, ProcessLookupError, OSError):
+                    pass
+        finally:
+            # Cancellation during the wait used to skip kill() and leave Codex running.
+            try:
+                if p.returncode is None:
+                    try:
+                        p.kill()
+                    except ProcessLookupError:
+                        pass
+                    try:
+                        await p.wait()
+                    except (ProcessLookupError, OSError):
+                        pass
+            finally:
+                _LIVE_PIDS.discard(p.pid)
+                if self._err_task:
+                    self._err_task.cancel()
+                    self._err_task = None
 
 
 # ------------------------------------------------------------------ JSON-RPC client
@@ -621,7 +936,7 @@ class ChatGPTProvider:
     def __init__(self, model: str = "", *, codex_bin: str | None = None, workdir: str | None = None,
                  effort: str = "low", argv: list[str] | None = None,
                  transport_factory: Callable[[list[str], str | None], Transport] | None = None,
-                 turn_timeout_s: float = 90.0):
+                 turn_timeout_s: float = 90.0, refusal: str | None = None):
         self.model = "" if model in ("", "default") else model
         self.name = f"chatgpt:{self.model or 'default'}"
         self.codex_bin = codex_bin
@@ -630,12 +945,13 @@ class ChatGPTProvider:
         self._argv = argv
         self._factory = transport_factory
         self.turn_timeout_s = turn_timeout_s
+        self.refusal = refusal
         self.timing = StreamTiming()
 
     def _launch(self) -> list[str]:
         if self._argv is None:
             if not self.codex_bin:
-                raise ProviderError(ownership_issue() or INSTALL_HINT)
+                raise ProviderError(self.refusal or ownership_issue() or INSTALL_HINT)
             self._argv = launch_argv(self.codex_bin)
         return self._argv
 
@@ -775,9 +1091,12 @@ class ChatGPTProvider:
 
 def create(model: str, config: Any) -> ChatGPTProvider:
     data_dir = Path(getattr(config, "data_dir", "") or Path.home() / ".freefall").expanduser()
+    codex = find_codex(config)
+    refusal = None if codex else (ownership_issue() or not_owned_message(config) or INSTALL_HINT)
     return ChatGPTProvider(
         model,
-        codex_bin=find_codex(config),
+        codex_bin=codex,
         workdir=str(data_dir / "chatgpt-workdir"),
         effort=getattr(config, "codex_effort", "low"),
+        refusal=refusal,
     )

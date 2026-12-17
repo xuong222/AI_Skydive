@@ -1,6 +1,10 @@
 //! The UI Automation backend: reads the bound target's accessibility tree and
 //! acts on its elements without the pointer.
 //!
+//! [`UiaAccessibility`] is not called on the session thread. The session's
+//! worker owns [`UiaOnWorker`] and calls `tree` and `act` there. COM is
+//! created on that worker. The session thread only publishes the result.
+//!
 //! - Reads only the target's own top-level windows (pid plus creation time),
 //!   one cache request per window, the control view only.
 //! - A password field stays on the tree, so the field is recorded. Its value
@@ -45,8 +49,8 @@ use crate::proc::WinProbe;
 use crate::uia::{self, PressWay, UiaElement};
 use crate::wnd;
 
-/// Upper bounds for one read, so a huge document (a browser page) cannot
-/// stall the session. The core lists at most 150 elements anyway.
+/// Upper bounds for one read, so one walk cannot occupy the worker forever.
+/// The core lists at most 150 elements anyway.
 pub const MAX_NODES: usize = 4000;
 pub const MAX_DEPTH: usize = 64;
 
@@ -118,7 +122,12 @@ impl Walk<'_> {
         self.budget -= 1;
         unsafe {
             let control_type = el.CachedControlType().ok()?.0;
-            let is_password = secure || el.CachedIsPassword().map(|b| b.as_bool()).unwrap_or(false);
+            // A failed password read is treated as secure, same as skip_value.
+            // unwrap_or(false) used to publish the field's value.
+            let is_password = secure || match el.CachedIsPassword() {
+                Ok(b) => b.as_bool(),
+                Err(_) => true,
+            };
             let r = el.CachedBoundingRectangle().unwrap_or_default();
             let screen = [f64::from(r.left), f64::from(r.top), f64::from(r.right - r.left), f64::from(r.bottom - r.top)];
             let role = uia::role(control_type);
@@ -437,6 +446,33 @@ fn insert(el: &IUIAutomationElement, text: &str) -> Result<&'static str, String>
     uia::judged("ax-value", &uia::Expect::Value(want), &seen).map_err(|e| e.to_string())
 }
 
+/// Accessibility backend for the session worker. UI Automation objects live
+/// in that thread's local storage, not on the session thread.
+pub struct UiaOnWorker;
+
+thread_local! {
+    static UIA: std::cell::RefCell<Option<UiaAccessibility>> = const { std::cell::RefCell::new(None) };
+}
+
+impl Accessibility for UiaOnWorker {
+    fn tree(&mut self, target: TargetBinding, region: [f64; 4], frame: [u32; 2]) -> Result<Vec<AxNode>, String> {
+        with_uia(|uia| uia.tree(target, region, frame))
+    }
+    fn act(&mut self, target: TargetBinding, element: &AxElement, action: &AxAction) -> Result<&'static str, String> {
+        with_uia(|uia| uia.act(target, element, action))
+    }
+}
+
+fn with_uia<T>(f: impl FnOnce(&mut UiaAccessibility) -> Result<T, String>) -> Result<T, String> {
+    UIA.with(|slot| {
+        let mut slot = slot.borrow_mut();
+        if slot.is_none() {
+            *slot = Some(UiaAccessibility::new()?);
+        }
+        f(slot.as_mut().expect("uia"))
+    })
+}
+
 impl Accessibility for UiaAccessibility {
     fn tree(&mut self, target: TargetBinding, region: [f64; 4], frame: [u32; 2]) -> Result<Vec<AxNode>, String> {
         self.last.clear();
@@ -444,10 +480,13 @@ impl Accessibility for UiaAccessibility {
         let mut walk = Walk { region, frame, budget: MAX_NODES, starts: HashMap::new(), flat: &mut flat };
         let mut roots = Vec::new();
         // Only the target's own windows: another process's tree is never read.
-        for w in wnd::list().into_iter().filter(|w| w.info.owner == target && w.info.on_screen) {
+        let windows: Vec<_> = wnd::list().into_iter().filter(|w| w.info.owner == target && w.info.on_screen).collect();
+        let mut missed = 0;
+        for w in &windows {
             let hwnd = HWND(w.ax_root as *mut c_void);
             let Ok(root) = (unsafe { self.automation.ElementFromHandleBuildCache(hwnd, &self.cache) }) else {
-                continue; // the window closed between the listing and the read
+                missed += 1; // the window closed between the listing and the read
+                continue;
             };
             if let Some(u) = walk.element(&root, 0, false) {
                 let starts = walk.starts.clone();
@@ -455,6 +494,11 @@ impl Accessibility for UiaAccessibility {
             }
         }
         self.last = flat;
+        // Every on-screen window failed to bind. An empty Ok would look like
+        // an app with no controls.
+        if !windows.is_empty() && missed == windows.len() {
+            return Err("uia: could not read the window".into());
+        }
         Ok(roots)
     }
 

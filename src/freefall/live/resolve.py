@@ -22,8 +22,12 @@ from ..elements import ElementStore, ElementTable
 from ..providers.base import Message
 from ..types import Frame
 
-TEXT_ROLES = {"AXTextField", "AXTextArea", "AXSearchField", "AXComboBox"}
-BUTTON_ROLES = {"AXButton", "AXMenuButton", "AXPopUpButton", "AXLink", "AXCheckBox", "AXRadioButton", "AXTab", "AXMenuItem"}
+# macOS Accessibility roles, plus the short names the Windows UI Automation tree sends.
+TEXT_ROLES = {"AXTextField", "AXTextArea", "AXSearchField", "AXComboBox", "field", "combobox"}
+BUTTON_ROLES = {
+    "AXButton", "AXMenuButton", "AXPopUpButton", "AXLink", "AXCheckBox", "AXRadioButton", "AXTab", "AXMenuItem",
+    "button", "link", "checkbox", "radio", "tab", "menuitem",
+}
 ROLE_WORDS: dict[str, set[str]] = {
     "field": TEXT_ROLES,
     "box": TEXT_ROLES,
@@ -32,10 +36,10 @@ ROLE_WORDS: dict[str, set[str]] = {
     "searchbox": TEXT_ROLES,
     "bar": TEXT_ROLES,
     "button": BUTTON_ROLES,
-    "link": {"AXLink"},
-    "checkbox": {"AXCheckBox"},
-    "tab": {"AXTab", "AXRadioButton"},
-    "menu": {"AXMenuItem", "AXMenuButton", "AXPopUpButton", "AXMenuBarItem"},
+    "link": {"AXLink", "link"},
+    "checkbox": {"AXCheckBox", "checkbox"},
+    "tab": {"AXTab", "AXRadioButton", "tab"},
+    "menu": {"AXMenuItem", "AXMenuButton", "AXPopUpButton", "AXMenuBarItem", "menuitem"},
 }
 ORDINALS = {
     "first": 1, "1st": 1, "second": 2, "2nd": 2, "third": 3, "3rd": 3, "fourth": 4, "4th": 4,
@@ -43,7 +47,10 @@ ORDINALS = {
     "last": -1,
 }
 STOP = {"the", "a", "an", "on", "in", "of", "to", "at", "for", "please", "that", "this", "it", "one", "item", "element", "named", "called", "labeled", "with", "list", "page", "screen", "window", "click", "open", "press", "tap"}
-INTERACTIVE = TEXT_ROLES | BUTTON_ROLES | {"AXCell", "AXRow", "AXMenuBarItem", "AXDisclosureTriangle", "AXImage", "AXStaticText"}
+INTERACTIVE = TEXT_ROLES | BUTTON_ROLES | {
+    "AXCell", "AXRow", "AXMenuBarItem", "AXDisclosureTriangle", "AXImage", "AXStaticText",
+    "cell", "row", "image", "text", "slider",
+}
 
 
 def words(text: str) -> list[str]:
@@ -62,6 +69,7 @@ class Found:
     ms: float
     score: float = 1.0
     role: str = ""
+    n: int | None = None
 
     def as_dict(self) -> dict[str, Any]:
         return {"x": self.x, "y": self.y, "label": self.label, "via": self.via, "ms": round(self.ms, 1)}
@@ -86,7 +94,7 @@ def score_candidate(target_words: list[str], roles: set[str] | None, c: dict) ->
     role = c.get("role", "")
     if roles:
         s = s + 0.3 if role in roles else s * 0.5
-    if role == "AXStaticText":
+    if role in {"AXStaticText", "text"}:
         s *= 0.8
     elif role not in INTERACTIVE:
         s *= 0.6
@@ -206,9 +214,11 @@ class Resolver:
         self.stats = {"ax": 0, "ax_choice": 0, "grounder": 0, "miss": 0}
 
     def _found(self, c: dict, via: str, t0: float, score: float) -> Found:
+        raw = c.get("n")
+        n = raw if isinstance(raw, int) and raw > 0 else None
         return Found(
             int(c["x"] + c["w"] / 2), int(c["y"] + c["h"] / 2), describe(c), via,
-            (time.perf_counter() - t0) * 1000, score, c.get("role", ""),
+            (time.perf_counter() - t0) * 1000, score, c.get("role", ""), n,
         )
 
     async def _choose(self, target: str, cands: list[dict]) -> dict | None:

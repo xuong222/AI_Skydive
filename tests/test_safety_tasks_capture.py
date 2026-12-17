@@ -29,13 +29,23 @@ def test_deny_sees_through_shell_obfuscation_and_multiline_asks():
         assert run(SafetyGate(d).check(parse_line(line))).action == "deny", line
     assert d.calls == []
     v = run(SafetyGate(FakeDecider({"risk": 0})).check(parse_line(r'type "ls\nrm x"')))
-    assert v.action == "confirm" and "multiline" in v.reason
+    if sys.platform == "win32":
+        # `rm` is a Windows deny command, so this sample never reaches the
+        # multiline confirm. A newline that is not a deny command still asks.
+        assert v.action == "deny"
+        multiline = run(SafetyGate(FakeDecider({"risk": 0})).check(parse_line(r'type "hello\nthere"')))
+        assert multiline.action == "confirm" and "multiline" in multiline.reason
+    else:
+        assert v.action == "confirm" and "multiline" in v.reason
     assert run(SafetyGate(FakeDecider({"risk": 0})).check(parse_line('type "hello"'))).action == "allow"
 
 
 def test_rule_confirm_beats_low_risk():
     # Deleting files by shortcut asks even when the decider says low risk.
-    for line in ("press cmd+delete", "press cmd+shift+delete"):
+    # macOS: Cmd+Delete moves to Trash. Windows: Shift+Delete skips the Recycle Bin.
+    lines = ("press shift+delete", "press ctrl+shift+delete") if sys.platform == "win32" else (
+        "press cmd+delete", "press cmd+shift+delete")
+    for line in lines:
         assert run(SafetyGate(FakeDecider({"risk": 0})).check(parse_line(line))).action == "confirm", line
 
 
@@ -49,7 +59,10 @@ def test_decider_risk_threshold_and_normalization():
 
 def test_confirmation_cannot_be_split_or_padded():
     gate = SafetyGate(FakeDecider({"risk": 0}))
-    for line in ("press rightcmd+delete", "press cmd+a+delete", "press cmd+option+delete"):
+    # The right-hand modifier and extra keys must not dodge the delete shortcut.
+    lines = ("press rightshift+delete", "press shift+a+delete", "press shift+control+delete") if sys.platform == "win32" else (
+        "press rightcmd+delete", "press cmd+a+delete", "press cmd+option+delete")
+    for line in lines:
         assert run(gate.check(parse_line(line))).action == "confirm", line
 
 
@@ -85,6 +98,18 @@ def test_safe_commands_skip_decider():
     for line in ("move 1 1", "scroll 1 1 0 10", "wait 10", "press down", 'say "x"', address):
         assert run(gate.check(parse_line(line))).action == "allow"
     assert d.calls == []
+
+
+def test_windows_key_is_not_a_safe_zoom_combo():
+    # On Windows cmd is the Windows key. Safe zoom is control+= and control+-.
+    # Elsewhere cmd+= is the zoom shortcut, so it stays off the risk check.
+    gate = SafetyGate()
+    cmd_zoom = parse_line("press cmd+=")
+    if sys.platform == "win32":
+        assert gate.needs_risk_check(cmd_zoom)
+        assert not gate.needs_risk_check(parse_line("press control+="))
+    else:
+        assert not gate.needs_risk_check(cmd_zoom)
 
 
 def test_slow_decider_falls_back_to_local_heuristic():
@@ -145,8 +170,10 @@ def test_run_logs_are_owner_only(tmp_path):
     t = Telemetry(tmp_path / "runs", SessionClock())
     t.event("x", text="typed secret")
     t.close()
-    assert (tmp_path / "runs").stat().st_mode & 0o777 == 0o700
-    assert t.path.stat().st_mode & 0o777 == 0o600
+    if sys.platform != "win32":
+        # Windows stat() does not report the 0700/0600 bits os.open asked for.
+        assert (tmp_path / "runs").stat().st_mode & 0o777 == 0o700
+        assert t.path.stat().st_mode & 0o777 == 0o600
     assert read_run(t.path)[0]["text"] == "typed secret"
 
 

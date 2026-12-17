@@ -2,7 +2,10 @@
 //! 11, encoded as JPEG by the Windows Imaging Component. No crate beyond
 //! Microsoft's `windows` bindings.
 //!
-//! - Full screen: one capture item for the display's monitor.
+//! - Full screen: one capture item for the display's monitor. A monitor
+//!   Windows.Graphics.Capture will not open (the GDI handle is real, and the
+//!   call returns "could not capture the given monitor") is not filled with a
+//!   GDI copy. The frame is that display's windows, composed where they sit.
 //! - Private mode: one capture item per top-level window of the bound target
 //!   (pid plus creation time), composed on black at their screen positions.
 //!   A window's item holds that window's own pixels as the compositor draws
@@ -225,6 +228,19 @@ impl Stream {
         self.live.closed.load(Ordering::SeqCst)
     }
 
+    /// Take a frame if one is already waiting. `Ok(true)` means the first
+    /// frame has not arrived yet. Nothing is waited for here.
+    fn poll(&mut self, gpu: &Gpu) -> Result<bool, String> {
+        let failed = match self.latest(gpu, Duration::ZERO) {
+            Ok(_) => None,
+            Err(why) => Some(why),
+        };
+        match failed {
+            Some(why) => Err(why),
+            None => Ok(self.pending),
+        }
+    }
+
     /// The newest picture (the last one again when nothing changed), or None
     /// before the first frame. `wait` gives a capture that just started time
     /// to deliver that first frame.
@@ -430,28 +446,125 @@ impl WinCapture {
     }
 
     /// The display, as a frame.
+    ///
+    /// The monitor item is tried first. On this machine the only GDI monitor
+    /// can be a real `HMONITOR` (often `0x10001`) that `CreateForMonitor`
+    /// still rejects, because it has no DXGI output. The windows on that
+    /// display are then composed instead. Their pixels come from the same
+    /// window items private mode uses, never from a GDI screen copy.
     fn full_screen(&mut self, display: u32, region: Rect) -> Result<Canvas, String> {
         let displays = capture::number(monitors());
         let (_, monitor) = displays.iter().find(|(id, _)| *id == display).ok_or("capture: unknown display")?;
         let source = Source::Monitor(monitor.handle);
-        self.streams.retain(|s, _| *s == source);
+        let monitor_rect = monitor.rect;
+        match self.monitor_canvas(source, monitor_rect, region) {
+            Ok(canvas) => Ok(canvas),
+            Err(monitor_why) => self.compose_display(monitor_rect, region).map_err(|why| format!("{why} ({monitor_why})")),
+        }
+    }
+
+    /// One capture item for the monitor. Window streams are left running until
+    /// this succeeds, so a rejected monitor does not tear them down.
+    fn monitor_canvas(&mut self, source: Source, monitor_rect: Rect, region: Rect) -> Result<Canvas, String> {
+        let built = self.read_monitor(source, monitor_rect, region);
+        match &built {
+            Ok(_) => self.streams.retain(|s, _| *s == source),
+            Err(_) => {
+                self.streams.remove(&source);
+            }
+        }
+        built
+    }
+
+    fn read_monitor(&mut self, source: Source, monitor_rect: Rect, region: Rect) -> Result<Canvas, String> {
         let (stream, _) = Self::stream(&mut self.streams, &self.gpu, source)?;
         let picture = match stream.latest(&self.gpu, FIRST_FRAME) {
             Ok(Some(picture)) => picture,
             failed => {
-                let why = failed.err().unwrap_or_else(|| "capture: the display delivered no frame".into());
-                self.streams.remove(&source); // start over next time
-                return Err(why);
+                return Err(failed.err().unwrap_or_else(|| "capture: the display delivered no frame".into()));
             }
         };
-        if monitor.rect == region && (picture.width, picture.height) == (region[2] as u32, region[3] as u32) {
+        if monitor_rect == region && (picture.width, picture.height) == (region[2] as u32, region[3] as u32) {
             // The usual case: the picture is the frame. Scaled in one pass.
             return picture.scaled(capture::MAX_EDGE).ok_or_else(|| "capture: the frame could not be read".into());
         }
         // The display changed size under the plan: only what is inside both.
         let mut canvas = Canvas::black(region[2] as u32, region[3] as u32);
-        if !canvas.draw(region, monitor.rect, picture) {
+        if !canvas.draw(region, monitor_rect, picture) {
             return Err("capture: the display is outside the captured area".into());
+        }
+        Ok(capture::downscale(canvas, capture::MAX_EDGE))
+    }
+
+    /// Every on-screen window that meets this display, back to front.
+    /// A window Windows will not capture is left out. No window, or a canvas
+    /// that is still black, is not a frame.
+    fn compose_display(&mut self, display_rect: Rect, region: Rect) -> Result<Canvas, String> {
+        let listing = wnd::list();
+        let usable = capture::capturable(&listing, &self.refused.borrow());
+        // This process's own windows stay out. The session thread was waiting
+        // on a frame from the window thread, and the tool window is not the
+        // picture. Everything else on the display is.
+        let me = std::process::id();
+        let wanted: Vec<(isize, TargetBinding, Rect)> = usable
+            .iter()
+            .filter(|w| w.info.on_screen && w.info.owner.pid != me)
+            .filter_map(|w| {
+                let rect = capture::to_px(w.info.rect)?;
+                capture::intersect(rect, display_rect)?;
+                capture::intersect(rect, region)?;
+                Some((w.hwnd, w.info.owner, rect))
+            })
+            .collect();
+        if wanted.is_empty() {
+            return Err("capture: the display has no window to capture".into());
+        }
+        self.streams.retain(|s, _| matches!(s, Source::Window(h) if wanted.iter().any(|(k, _, _)| k == h)));
+        let mut failed: Option<String> = None;
+        for &(hwnd, owner, _) in &wanted {
+            if let Err(why) = Self::stream(&mut self.streams, &self.gpu, Source::Window(hwnd)) {
+                self.streams.remove(&Source::Window(hwnd));
+                self.refused.borrow_mut().push((hwnd, owner));
+                failed = Some(why);
+            }
+        }
+        let deadline = Instant::now() + FIRST_FRAME;
+        let mut broken: Vec<(isize, TargetBinding, String)> = Vec::new();
+        loop {
+            let mut waiting = false;
+            for &(hwnd, owner, _) in &wanted {
+                if broken.iter().any(|(h, _, _)| *h == hwnd) || !self.streams.contains_key(&Source::Window(hwnd)) {
+                    continue;
+                }
+                let polled = {
+                    let gpu = &self.gpu;
+                    let stream = self.streams.get_mut(&Source::Window(hwnd)).expect("present");
+                    if stream.pending { stream.poll(gpu) } else { Ok(false) }
+                };
+                match polled {
+                    Ok(true) => waiting = true,
+                    Ok(false) => {}
+                    Err(why) => broken.push((hwnd, owner, why)),
+                }
+            }
+            if !waiting || Instant::now() >= deadline {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        for (hwnd, owner, why) in broken {
+            self.streams.remove(&Source::Window(hwnd));
+            self.refused.borrow_mut().push((hwnd, owner));
+            failed = Some(why);
+        }
+        let mut canvas = Canvas::black(region[2] as u32, region[3] as u32);
+        let mut drawn = 0;
+        for &(hwnd, _, rect) in wanted.iter().rev() {
+            let Some(picture) = self.streams.get(&Source::Window(hwnd)).and_then(|stream| stream.picture.as_ref()) else { continue };
+            drawn += usize::from(canvas.draw_over(region, rect, picture));
+        }
+        if drawn == 0 || canvas.bgr.iter().all(|&b| b == 0) {
+            return Err(failed.unwrap_or_else(|| "capture: the display's windows delivered no frame".into()));
         }
         Ok(capture::downscale(canvas, capture::MAX_EDGE))
     }

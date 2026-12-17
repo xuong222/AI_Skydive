@@ -117,6 +117,8 @@ pub enum ConfirmPolicy {
     #[default]
     Deny,
     Approve,
+    /// Leave `confirm.request` for a window to answer.
+    Ask,
 }
 
 /// May a command with `cmd_mode` run in a session in `session_mode`?
@@ -133,6 +135,8 @@ pub fn check_mode(session_mode: Mode, cmd_mode: Option<Mode>, drive_consent: boo
         Mode::Background => Ok(()),
         Mode::Drive if !drive_consent => Err("bad_command: drive needs consent".into()),
         Mode::Drive => Ok(()),
+        // Acting lines are refused by the session. Ink is allowed.
+        Mode::Guide => Ok(()),
     }
 }
 
@@ -173,6 +177,7 @@ mod tests {
         assert_eq!(check_mode(Mode::Background, None, false, false), Err("no_target_app".into()));
         assert!(check_mode(Mode::Drive, None, false, true).is_err());
         assert!(check_mode(Mode::Drive, None, true, false).is_ok());
+        assert!(check_mode(Mode::Guide, None, false, false).is_ok());
         assert_eq!(ConfirmPolicy::default(), ConfirmPolicy::Deny);
     }
 }

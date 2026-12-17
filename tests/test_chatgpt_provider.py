@@ -31,21 +31,203 @@ STUB = Path(__file__).with_name("codex_stub.py")
 MSGS = [Message("system", "SYSTEM PROMPT"), Message("user", "Task: open a new Safari tab")]
 FRAME = Frame(b"\xff\xd8jpeg", 64, 40, 0.0)
 
+# cmd.exe would add COMSPEC, PATHEXT and PROMPT, and the trimmed-environment
+# test reads this process's environment. A real exe inherits it unchanged and
+# starts the same Python wrapper the shebang runs on Unix.
+_WINDOWS_LAUNCHER_CS = r"""
+using System;
+using System.Diagnostics;
+using System.IO;
+using System.Runtime.InteropServices;
+using System.Text;
+
+class CodexLaunch {
+    const int STARTF_USESTDHANDLES = 0x00000100;
+    const uint CREATE_NO_WINDOW = 0x08000000;
+    const int STD_INPUT_HANDLE = -10;
+    const int STD_OUTPUT_HANDLE = -11;
+    const int STD_ERROR_HANDLE = -12;
+    const uint HANDLE_FLAG_INHERIT = 0x00000001;
+
+    [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+    struct STARTUPINFO {
+        public int cb;
+        public string lpReserved;
+        public string lpDesktop;
+        public string lpTitle;
+        public int dwX;
+        public int dwY;
+        public int dwXSize;
+        public int dwYSize;
+        public int dwXCountChars;
+        public int dwYCountChars;
+        public int dwFillAttribute;
+        public int dwFlags;
+        public short wShowWindow;
+        public short cbReserved2;
+        public IntPtr lpReserved2;
+        public IntPtr hStdInput;
+        public IntPtr hStdOutput;
+        public IntPtr hStdError;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    struct PROCESS_INFORMATION {
+        public IntPtr hProcess;
+        public IntPtr hThread;
+        public int dwProcessId;
+        public int dwThreadId;
+    }
+
+    [DllImport("kernel32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
+    static extern bool CreateProcessW(
+        string lpApplicationName,
+        StringBuilder lpCommandLine,
+        IntPtr lpProcessAttributes,
+        IntPtr lpThreadAttributes,
+        bool bInheritHandles,
+        uint dwCreationFlags,
+        IntPtr lpEnvironment,
+        string lpCurrentDirectory,
+        ref STARTUPINFO lpStartupInfo,
+        out PROCESS_INFORMATION lpProcessInformation);
+
+    [DllImport("kernel32.dll")]
+    static extern IntPtr GetStdHandle(int nStdHandle);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    static extern bool SetHandleInformation(IntPtr hObject, uint dwMask, uint dwFlags);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    static extern uint WaitForSingleObject(IntPtr hHandle, uint dwMilliseconds);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    static extern bool GetExitCodeProcess(IntPtr hProcess, out uint lpExitCode);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    static extern bool CloseHandle(IntPtr hObject);
+
+    static string Quote(string s) {
+        if (s.Length > 0 && s.IndexOfAny(new char[] { ' ', '\t', '"' }) < 0)
+            return s;
+        var sb = new StringBuilder();
+        sb.Append('"');
+        int bs = 0;
+        foreach (char c in s) {
+            if (c == '\\') { bs++; continue; }
+            if (c == '"') {
+                sb.Append('\\', bs * 2 + 1);
+                sb.Append('"');
+                bs = 0;
+                continue;
+            }
+            if (bs > 0) { sb.Append('\\', bs); bs = 0; }
+            sb.Append(c);
+        }
+        if (bs > 0) sb.Append('\\', bs * 2);
+        sb.Append('"');
+        return sb.ToString();
+    }
+
+    static int Main(string[] args) {
+        try {
+            string exe = Process.GetCurrentProcess().MainModule.FileName;
+            string folder = Path.GetDirectoryName(exe);
+            string[] cfg = File.ReadAllLines(Path.Combine(folder, "codex.launch"), Encoding.UTF8);
+            var cmd = new StringBuilder(32768);
+            cmd.Append(Quote(cfg[0]));
+            cmd.Append(' ');
+            cmd.Append(Quote(cfg[1]));
+            foreach (string a in args) {
+                cmd.Append(' ');
+                cmd.Append(Quote(a));
+            }
+            IntPtr hin = GetStdHandle(STD_INPUT_HANDLE);
+            IntPtr hout = GetStdHandle(STD_OUTPUT_HANDLE);
+            IntPtr herr = GetStdHandle(STD_ERROR_HANDLE);
+            SetHandleInformation(hin, HANDLE_FLAG_INHERIT, HANDLE_FLAG_INHERIT);
+            SetHandleInformation(hout, HANDLE_FLAG_INHERIT, HANDLE_FLAG_INHERIT);
+            SetHandleInformation(herr, HANDLE_FLAG_INHERIT, HANDLE_FLAG_INHERIT);
+            var si = new STARTUPINFO();
+            si.cb = Marshal.SizeOf(si);
+            si.dwFlags = STARTF_USESTDHANDLES;
+            si.hStdInput = hin;
+            si.hStdOutput = hout;
+            si.hStdError = herr;
+            PROCESS_INFORMATION pi;
+            if (!CreateProcessW(cfg[0], cmd, IntPtr.Zero, IntPtr.Zero, true, CREATE_NO_WINDOW,
+                                IntPtr.Zero, null, ref si, out pi)) {
+                Console.Error.WriteLine("launch failed " + Marshal.GetLastWin32Error());
+                return 1;
+            }
+            WaitForSingleObject(pi.hProcess, 0xFFFFFFFF);
+            uint code;
+            GetExitCodeProcess(pi.hProcess, out code);
+            CloseHandle(pi.hThread);
+            CloseHandle(pi.hProcess);
+            return (int)code;
+        } catch (Exception ex) {
+            Console.Error.WriteLine(ex.ToString());
+            return 1;
+        }
+    }
+}
+"""
+
+
+def _windows_codex_launcher() -> bytes:
+    """Tiny Win32 exe: run the Python wrapper beside it, inheriting stdio and env."""
+    cached = getattr(_windows_codex_launcher, "bytes", None)
+    if cached is not None:
+        return cached
+    import subprocess
+    import tempfile
+
+    root = os.environ.get("SystemRoot", r"C:\Windows")
+    compilers = [
+        Path(root) / "Microsoft.NET" / "Framework64" / "v4.0.30319" / "csc.exe",
+        Path(root) / "Microsoft.NET" / "Framework" / "v4.0.30319" / "csc.exe",
+    ]
+    csc = next((path for path in compilers if path.is_file()), None)
+    if csc is None:
+        raise RuntimeError("Windows Codex stub needs csc.exe from the .NET Framework to build a Win32 launcher")
+    with tempfile.TemporaryDirectory(prefix="freefall-codex-launcher-") as tmp:
+        folder = Path(tmp)
+        src = folder / "launch.cs"
+        out = folder / "launch.exe"
+        rsp = folder / "launch.rsp"
+        src.write_text(_WINDOWS_LAUNCHER_CS, encoding="utf-8", newline="\n")
+        rsp.write_text("\n".join(["/nologo", "/optimize", f'/out:"{out}"', f'"{src}"']) + "\n", encoding="utf-8")
+        built = subprocess.run([str(csc), f"@{rsp}"], capture_output=True, text=True)
+        if built.returncode != 0 or not out.is_file():
+            detail = (built.stderr or built.stdout or "csc produced no exe").strip()
+            raise RuntimeError(f"could not build the Windows Codex stub launcher: {detail}")
+        data = out.read_bytes()
+    _windows_codex_launcher.bytes = data
+    return data
+
 
 @pytest.fixture
 def codex(tmp_path, monkeypatch):
     """A `codex` executable that is the stub, plus its JSONL log. Freefall gives
     Codex a trimmed environment, so the stub's settings travel in a file the
     wrapper loads, not in environment variables."""
-    exe = tmp_path / "bin" / "codex"
+    exe = tmp_path / "bin" / ("codex.exe" if sys.platform == "win32" else "codex")
     exe.parent.mkdir()
     settings = tmp_path / "stub-settings.json"
     log = tmp_path / "codex.jsonl"
-    exe.write_text(
+    script = (
         f"#!{sys.executable}\nimport json, os, runpy\n"
         f"os.environ.update(json.load(open({str(settings)!r}, encoding='utf-8')))\n"
-        f"runpy.run_path({str(STUB)!r}, run_name='__main__')\n", encoding="utf-8")
-    exe.chmod(exe.stat().st_mode | stat.S_IXUSR)
+        f"runpy.run_path({str(STUB)!r}, run_name='__main__')\n")
+    if sys.platform == "win32":
+        wrapper = exe.parent / "codex_launch.py"
+        wrapper.write_text(script, encoding="utf-8", newline="\n")
+        (exe.parent / "codex.launch").write_bytes((sys.executable + "\n" + str(wrapper) + "\n").encode("utf-8"))
+        exe.write_bytes(_windows_codex_launcher())
+    else:
+        exe.write_text(script, encoding="utf-8")
+        exe.chmod(exe.stat().st_mode | stat.S_IXUSR)
 
     def mode(value):
         settings.write_text(json.dumps({"CODEX_STUB_LOG": str(log), "CODEX_STUB_MODE": value}), encoding="utf-8")
@@ -97,8 +279,9 @@ def test_find_codex_uses_trusted_folders_and_never_installs(tmp_path):
 
 
 def test_doctor_without_posix_ownership_checks(tmp_path, monkeypatch):
-    """Windows has no getuid. Neither discovery nor an explicit path can establish trust."""
+    """No uid and not Windows: neither discovery nor an explicit path can establish trust."""
     exe = make_exe(tmp_path / "bin/codex")
+    monkeypatch.setattr(sys, "platform", "unknown")
     monkeypatch.delattr(os, "getuid", raising=False)
     monkeypatch.setattr(Path, "home", lambda: tmp_path)
     monkeypatch.setenv("PATH", str(exe.parent))
@@ -119,13 +302,239 @@ def test_doctor_without_posix_ownership_checks(tmp_path, monkeypatch):
         collect(get_provider("codex:", cfg))
 
 
+def _windows_sids(monkeypatch, owner, current):
+    """Windows trust, with the owner SID injected. Must not call os.getuid.
+
+    `owner` and `current` may be SID strings or callables. A callable owner
+    receives the path, so one link can belong to someone else.
+    """
+    monkeypatch.setattr(sys, "platform", "win32")
+
+    def forbid_getuid():
+        pytest.fail("Windows trust must not call os.getuid")
+
+    monkeypatch.setattr(os, "getuid", forbid_getuid, raising=False)
+    monkeypatch.setattr(
+        chatgpt, "_owner_sid", owner if callable(owner) else (lambda path, owner=owner: owner))
+    monkeypatch.setattr(
+        chatgpt, "_current_sid", current if callable(current) else (lambda current=current: current))
+
+
+def _locked_down_launch(codex_path):
+    """The existing Codex launch, with the CLI's answers faked. No process, no network."""
+    def run(argv):
+        if "features" in argv:
+            return SimpleNamespace(returncode=0, stdout="shell_tool stable true\n", stderr="")
+        if "mcp" in argv:
+            return SimpleNamespace(returncode=0, stdout="[]", stderr="")
+        return SimpleNamespace(returncode=1, stdout="", stderr="")
+
+    return chatgpt.launch_argv(codex_path, run)
+
+
+def test_windows_refuses_a_codex_owned_by_someone_else(tmp_path, monkeypatch):
+    """The owner SID is not the current user: do not run that path, and say what to do."""
+    me, other = "S-1-5-21-1-2-3-1001", "S-1-5-21-9-9-9-1002"
+    assert chatgpt.owner_is_trusted(me, me)
+    assert not chatgpt.owner_is_trusted(other, me)
+    assert not chatgpt.owner_is_trusted(None, me)
+    assert not chatgpt.owner_is_trusted("", me)
+    assert not chatgpt.owner_is_trusted(0, me)  # a uid is not a Windows SID
+    exe = make_exe(tmp_path / "bin" / "codex")
+    _windows_sids(monkeypatch, other, me)
+    assert chatgpt.ownership_issue() is None
+    assert chatgpt.trusted_executable(exe) is None
+    assert chatgpt.find_codex(SimpleNamespace(codex_bin=str(exe)), env={}, home=tmp_path) is None
+    assert chatgpt.find_codex(None, env={"FREEFALL_CODEX_BIN": str(exe)}, home=tmp_path) is None
+    assert chatgpt.not_owned_message(SimpleNamespace(codex_bin=str(exe)), env={}) == chatgpt.NOT_OWNED_HINT
+
+    def unexpected_status(_):
+        pytest.fail("doctor must not run the CLI")
+
+    cfg = Config(provider="chatgpt:", codex_bin=str(exe), data_dir=str(tmp_path / "data"))
+    line, fix = chatgpt_plan_check(cfg, status=unexpected_status)
+    assert "not owned" in line
+    assert fix and "does not own" in fix and "codex_bin" in fix
+    provider = get_provider("chatgpt:", cfg)
+    assert provider.codex_bin is None
+    with pytest.raises(ProviderError, match="does not own") as raised:
+        collect(provider)
+    assert "codex_bin" in str(raised.value)
+
+
+def test_windows_accepts_a_codex_owned_by_the_current_user(tmp_path, monkeypatch):
+    """The same SID can proceed into the locked-down Codex launch, with no os.getuid."""
+    me = "S-1-5-21-1-2-3-1001"
+    assert chatgpt.owner_is_trusted(me, me)
+    exe = make_exe(tmp_path / "bin" / "codex")
+    _windows_sids(monkeypatch, me, me)
+    assert chatgpt.ownership_issue() is None
+    found = chatgpt.find_codex(SimpleNamespace(codex_bin=str(exe)), env={}, home=tmp_path)
+    assert found == str(exe)
+    assert chatgpt.find_codex(None, env={"FREEFALL_CODEX_BIN": str(exe)}, home=tmp_path) == str(exe)
+    cfg = Config(provider="chatgpt:", codex_bin=str(exe), data_dir=str(tmp_path / "data"))
+    provider = get_provider("chatgpt:", cfg)
+    assert provider.codex_bin == str(exe) and provider.refusal is None
+    argv = _locked_down_launch(provider.codex_bin)
+    assert argv[:2] == [str(exe), "app-server"]
+    assert "shell_tool" in argv
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows owner SID")
+def test_windows_trusts_a_file_this_user_really_owns(tmp_path, monkeypatch):
+    """A file we just created is owned by this process. No injected SID, no os.getuid."""
+    def forbid_getuid():
+        pytest.fail("Windows trust must not call os.getuid")
+
+    monkeypatch.setattr(os, "getuid", forbid_getuid, raising=False)
+    exe = make_exe(tmp_path / "bin" / "codex")
+    current = chatgpt._current_sid()
+    assert current and chatgpt._owner_sid(exe) == current
+    assert chatgpt._owner_sid(exe.parent) == current
+    assert chatgpt.find_codex(SimpleNamespace(codex_bin=str(exe)), env={}, home=tmp_path) == str(exe)
+
+
+def test_windows_refuses_a_named_path_someone_else_owns_when_the_target_is_ours(tmp_path, monkeypatch):
+    """The resolved file can belong to this user while the path they named does not.
+
+    Resolving first would hide that path. Doctor says so, and does not run it.
+    The same path is accepted when its owner SID matches, so the refusal is the SID.
+    """
+    real = make_exe(tmp_path / "real" / "codex")
+    link = make_exe(tmp_path / "link" / "codex")
+    me, other = "S-1-5-21-1-2-3-1001", "S-1-5-21-9-9-9-1002"
+    original = Path.resolve
+
+    def resolve(self, strict=False):
+        if self == link:
+            return real
+        return original(self, strict=strict)
+
+    monkeypatch.setattr(Path, "resolve", resolve)
+    seen = {"link": other}
+
+    def owner(path):
+        return seen["link"] if Path(path) == link else me
+
+    _windows_sids(monkeypatch, owner, me)
+
+    def unexpected_status(_):
+        pytest.fail("doctor must not run the CLI")
+
+    cfg = Config(provider="chatgpt:", codex_bin=str(link), data_dir=str(tmp_path / "data"))
+    assert chatgpt.trusted_executable(link) is None
+    assert chatgpt.find_codex(SimpleNamespace(codex_bin=str(link)), env={}, home=tmp_path) is None
+    assert chatgpt.not_owned_message(SimpleNamespace(codex_bin=str(link)), env={}) == chatgpt.NOT_OWNED_HINT
+    line, fix = chatgpt_plan_check(cfg, status=unexpected_status)
+    assert "not owned" in line
+    assert fix and "does not own" in fix and "codex_bin" in fix
+    provider = get_provider("chatgpt:", cfg)
+    assert provider.codex_bin is None
+    with pytest.raises(ProviderError, match="does not own") as raised:
+        collect(provider)
+    assert "codex_bin" in str(raised.value)
+
+    seen["link"] = me
+    assert chatgpt.find_codex(SimpleNamespace(codex_bin=str(link)), env={}, home=tmp_path) == str(link)
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows directory junction")
+def test_windows_refuses_a_junction_to_a_folder_the_user_does_not_own(tmp_path, monkeypatch):
+    """Owning the junction is not enough: POSIX stat would see the target, and so do we.
+
+    A link higher on the path is checked too. When that link belongs to someone
+    else, doctor refuses it instead of running the CLI.
+    """
+    import subprocess
+    import tempfile
+
+    system = Path(os.environ["SYSTEMROOT"]) / "System32"
+    base = Path(tempfile.mkdtemp())
+    junc = base / "junc"
+    try:
+        subprocess.check_call(["cmd", "/c", "mklink", "/J", str(junc), str(system)], stdout=subprocess.DEVNULL)
+        current = chatgpt._current_sid()
+        assert current
+        # The junction's own SID is this user. Following it would report System32.
+        assert chatgpt._owner_sid(junc) == current
+        assert chatgpt._owner_sid(junc) != chatgpt._owner_sid(system)
+        assert chatgpt._safe_owner(junc) is False
+        assert chatgpt.trusted_executable(junc / "cmd.exe") is None
+    finally:
+        if junc.exists():
+            os.rmdir(junc)
+        if base.exists():
+            os.rmdir(base)
+
+    real = make_exe(tmp_path / "real" / "bin" / "codex")
+    hide = tmp_path / "hide"
+    hide.mkdir()
+    link = hide / "junc"
+    via = link / "bin" / "codex"
+    me, other = "S-1-5-21-1-2-3-1001", "S-1-5-21-9-9-9-1002"
+    foreign = {"on": False}
+
+    def owner(path):
+        if foreign["on"] and Path(path) == link:
+            return other
+        return me
+
+    try:
+        subprocess.check_call(
+            ["cmd", "/c", "mklink", "/J", str(link), str(real.parent.parent)], stdout=subprocess.DEVNULL)
+        _windows_sids(monkeypatch, owner, me)
+        assert chatgpt.find_codex(SimpleNamespace(codex_bin=str(via)), env={}, home=tmp_path) == str(via)
+        foreign["on"] = True
+        assert chatgpt.trusted_executable(via) is None
+        assert chatgpt.find_codex(SimpleNamespace(codex_bin=str(via)), env={}, home=tmp_path) is None
+        assert chatgpt.not_owned_message(SimpleNamespace(codex_bin=str(via)), env={}) == chatgpt.NOT_OWNED_HINT
+
+        def unexpected_status(_):
+            pytest.fail("doctor must not run the CLI")
+
+        cfg = Config(provider="chatgpt:", codex_bin=str(via), data_dir=str(tmp_path / "data"))
+        line, fix = chatgpt_plan_check(cfg, status=unexpected_status)
+        assert "not owned" in line
+        assert fix and "does not own" in fix and "codex_bin" in fix
+    finally:
+        if link.exists():
+            os.rmdir(link)
+
+
+def test_posix_owner_and_mode_rules_still_hold(monkeypatch):
+    """Root or this uid, and not writable by others. Group write only for wheel and admin."""
+    monkeypatch.setattr(sys, "platform", "linux")
+    monkeypatch.setattr(os, "getuid", lambda: 1000, raising=False)
+    assert chatgpt.ownership_issue() is None
+    assert chatgpt.owner_is_trusted(0, 1000) and chatgpt.owner_is_trusted(1000, 1000)
+    assert not chatgpt.owner_is_trusted(1001, 1000)
+    assert not chatgpt.owner_is_trusted("S-1-5-21-1", 1000)
+
+    def judge(uid, mode, gid=100):
+        path = SimpleNamespace(stat=lambda: SimpleNamespace(st_uid=uid, st_mode=mode, st_gid=gid))
+        return chatgpt._safe_owner(path)
+
+    assert judge(1000, 0o755) and judge(0, 0o755)
+    assert not judge(1001, 0o755)  # someone else
+    assert not judge(1000, 0o757)  # world-writable
+    assert not judge(0, 0o777)  # root, but others can replace it
+    assert not judge(1000, 0o775, gid=100)  # group-writable, ordinary group
+    assert judge(1000, 0o775, gid=0) and judge(1000, 0o775, gid=80)  # wheel, admin
+
+    def missing():
+        raise OSError("gone")
+
+    assert chatgpt._safe_owner(SimpleNamespace(stat=missing)) is False
+
+
 def test_relative_empty_and_current_folder_path_entries_never_run(tmp_path, monkeypatch):
     """PATH=. or an empty PATH entry must not pick ./codex from wherever the brain runs."""
     work = tmp_path / "work"
     planted = make_exe(work / "codex")
     monkeypatch.chdir(work)
     nobody = tmp_path / "nobody"
-    for path in [".", "", ":", "./", "work", f"{work}", f"::{work}:", "bin:."]:
+    sep = os.pathsep
+    for path in [".", "", sep, "./", "work", f"{work}", f"{sep}{sep}{work}{sep}", f"bin{sep}."]:
         assert chatgpt.find_codex(None, env={"PATH": path}, home=nobody) is None, path
     # A relative explicit choice is refused too, even though ./codex exists.
     assert chatgpt.find_codex(SimpleNamespace(codex_bin="codex"), env={}, home=nobody) is None
@@ -133,7 +542,7 @@ def test_relative_empty_and_current_folder_path_entries_never_run(tmp_path, monk
     assert chatgpt.find_codex(None, env={"FREEFALL_CODEX_BIN": "codex"}, home=nobody) is None
     # An absolute PATH folder that is not the current folder is fine.
     other = make_exe(tmp_path / "tools/codex")
-    assert chatgpt.find_codex(None, env={"PATH": f".:{other.parent}"}, home=nobody) == str(other)
+    assert chatgpt.find_codex(None, env={"PATH": f".{sep}{other.parent}"}, home=nobody) == str(other)
     assert planted.exists()
 
 
@@ -143,7 +552,9 @@ def test_a_cloned_repo_config_cannot_choose_the_codex_binary(tmp_path, monkeypat
     planted = make_exe(tmp_path / "repo/tools/codex")
     monkeypatch.setattr(config, "CONFIG_PATHS", [tmp_path / "none.toml", config.CWD_CONFIG])
     monkeypatch.chdir(tmp_path / "repo")
-    (tmp_path / "repo/freefall.toml").write_text(f'codex_bin = "{planted}"\ncodex_effort = "medium"\n', encoding="utf-8")
+    # TOML basic strings treat \U as a hex escape, so a Windows path cannot be interpolated raw.
+    (tmp_path / "repo/freefall.toml").write_text(
+        f"codex_bin = {json.dumps(str(planted))}\ncodex_effort = \"medium\"\n", encoding="utf-8")
     cfg = config.load_config()
     assert cfg.codex_bin == "" and cfg.codex_effort == "medium"  # harmless settings still apply
     assert "codex_bin" in capsys.readouterr().err
@@ -157,6 +568,7 @@ def test_usual_install_folders_win_over_earlier_path_folders(tmp_path):
     assert chatgpt.find_codex(None, env={"PATH": str(shadow.parent)}, home=home) == str(installed)
 
 
+@pytest.mark.skipif(sys.platform == "win32", reason="Unix mode bits; Windows trust compares owner SIDs")
 @pytest.mark.parametrize("what", ["file", "folder", "link-target"])
 def test_codex_others_can_replace_is_refused(tmp_path, what):
     nobody = tmp_path / "nobody"
@@ -521,7 +933,8 @@ def test_stub_process_round_trip_is_locked_down_on_the_wire(codex):
     assert methods[5] == "thread/start"  # the MCP check (two pages) passes before any thread starts
     start = sent[methods.index("thread/start")]["params"]
     assert Path(start["cwd"]) == codex.home / "data" / "chatgpt-workdir"  # an empty folder, not the user's project
-    assert oct(Path(start["cwd"]).stat().st_mode & 0o777) == "0o700"
+    if sys.platform != "win32":  # Windows stat does not store the mode passed to mkdir
+        assert oct(Path(start["cwd"]).stat().st_mode & 0o777) == "0o700"
     assert not list(Path(start["cwd"]).iterdir())
 
 
@@ -592,29 +1005,43 @@ def test_open_a_new_safari_tab_reaches_a_dry_run_action_on_fixture_app(codex):
     async def run():
         hub = Hub(cfg)
         events = []
+
+        async def exercise(ws):
+            await send(ws, "session.create", mode="dry-run", modes=["dry-run", "background", "drive"],
+                       target_app="FixtureApp")
+            await ws.send(jpeg_frame())
+            await send(ws, "input.text.append", text="open a new Safari tab")
+            async with asyncio.timeout(15):
+                while True:
+                    ev = json.loads(await ws.recv())
+                    events.append(ev)
+                    d = ev["data"]
+                    if ev["type"] == "computer.commands":
+                        for c in d["cmds"]:
+                            await send(ws, "computer.command.results",
+                                       results=[dict(cmd_id=c["cmd_id"], at=1, ok=True)])
+                    elif ev["type"] == "error":
+                        raise AssertionError(d)
+                    elif ev["type"] == "task.updated" and d.get("state") in ("done", "stopped", "failed"):
+                        break
+
         try:
-            with TemporaryDirectory(dir="/tmp") as tmp:
-                async with (
-                    unix_serve(hub.websocket, tmp + "/ws"),
-                    unix_connect(tmp + "/ws", uri="ws://localhost/v1/session") as ws,
-                ):
-                    await send(ws, "session.create", mode="dry-run", modes=["dry-run", "background", "drive"],
-                               target_app="FixtureApp")
-                    await ws.send(jpeg_frame())
-                    await send(ws, "input.text.append", text="open a new Safari tab")
-                    async with asyncio.timeout(15):
-                        while True:
-                            ev = json.loads(await ws.recv())
-                            events.append(ev)
-                            d = ev["data"]
-                            if ev["type"] == "computer.commands":
-                                for c in d["cmds"]:
-                                    await send(ws, "computer.command.results",
-                                               results=[dict(cmd_id=c["cmd_id"], at=1, ok=True)])
-                            elif ev["type"] == "error":
-                                raise AssertionError(d)
-                            elif ev["type"] == "task.updated" and d.get("state") in ("done", "stopped", "failed"):
-                                break
+            if sys.platform == "win32":
+                # asyncio has no Unix-socket server on Windows. Loopback TCP hits the same Hub handler.
+                from websockets.asyncio.client import connect
+                from websockets.asyncio.server import serve
+
+                async with serve(hub.websocket, "127.0.0.1", 0) as server:
+                    port = next(iter(server.sockets)).getsockname()[1]
+                    async with connect(f"ws://127.0.0.1:{port}/v1/session") as ws:
+                        await exercise(ws)
+            else:
+                with TemporaryDirectory(dir="/tmp") as tmp:
+                    async with (
+                        unix_serve(hub.websocket, tmp + "/ws"),
+                        unix_connect(tmp + "/ws", uri="ws://localhost/v1/session") as ws,
+                    ):
+                        await exercise(ws)
         finally:
             await chatgpt.close_all()
         return events

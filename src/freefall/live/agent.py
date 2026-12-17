@@ -14,6 +14,7 @@ the screen; its function calls become Freefall line commands.
 from __future__ import annotations
 
 import asyncio
+import inspect
 import json
 import re
 import sys
@@ -88,6 +89,81 @@ TOOLS = [
 
 REF = re.compile(r'@(?:"([^"]+)"|\'([^\']+)\'|(t\d+)\b)')
 RAW_TOLERANCE_PX = 16
+
+
+def background_line(line: str, n: int | None) -> tuple[str | None, str | None]:
+    """Background mode posts accessibility actions, not pixel clicks.
+
+    A click or double-click on a numbered element becomes `press #N`. Scroll,
+    pointer moves, and a target the tree does not have are refused here instead
+    of being sent as coordinates the client will reject.
+    """
+    verb = line.split(None, 1)[0].lower() if line.split() else ""
+    if verb in {"click", "double"} and n:
+        return f"press #{n}", None
+    if verb == "scroll":
+        return None, "background mode cannot scroll; it only uses accessibility"
+    if verb == "move":
+        return None, "background mode does not move the pointer"
+    return None, "background mode needs an accessibility element, not a pixel click"
+# Status is the parenthetical suffix of a confirmed line (`type "error" (ok)`).
+# Matching these words anywhere in the command text made a successful type fail.
+_ACT_FAILURE = ("denied", "error", "skipped", "busy", "refused")
+
+
+def _call_kwargs(handler, args) -> dict:
+    """Arguments the handler actually accepts.
+
+    Models add extra keys (`intent`, a stringified JSON object). Passing those
+    through `handler(**args)` raises TypeError and the tool does not run.
+    """
+    if isinstance(args, str):
+        try:
+            parsed = json.loads(args)
+        except ValueError:
+            parsed = None
+        args = parsed if isinstance(parsed, dict) else {}
+    if not isinstance(args, dict):
+        args = {}
+    allowed = inspect.signature(handler).parameters
+    return {key: value for key, value in args.items() if key in allowed}
+
+
+def _command_lines(lines) -> list[str] | None:
+    """Command strings, or None when `lines` is not a list of strings.
+
+    A JSON array delivered as one string is the array, not one command line.
+    """
+    if isinstance(lines, str):
+        text = lines.strip()
+        if text.startswith("["):
+            try:
+                parsed = json.loads(text)
+            except ValueError:
+                parsed = None
+            if isinstance(parsed, list):
+                lines = parsed
+            else:
+                lines = [text] if text else []
+        else:
+            lines = [ln for ln in text.splitlines() if ln.strip()]
+    if isinstance(lines, tuple):
+        lines = list(lines)
+    if not isinstance(lines, list) or any(not isinstance(item, str) for item in lines):
+        return None
+    return [item.strip() for item in lines if item.strip()]
+
+
+def _act_status(line: str) -> str:
+    """The `(status)` suffix, or the whole line when there is no suffix."""
+    if line.endswith(")") and " (" in line:
+        return line[line.rfind(" (") + 2 : -1]
+    return line
+
+
+def _act_failed(line: str) -> bool:
+    status = _act_status(line)
+    return not status or status == "no result" or status.startswith(_ACT_FAILURE)
 
 
 @dataclass
@@ -321,7 +397,7 @@ class LiveAgent:
         self.last_tool_t = t0
         handler = {"act": self.tool_act, "find": self.tool_find, "check": self.tool_check, "say": self.tool_say, "task": self.tool_task}.get(ev.name)
         try:
-            result = await handler(**ev.args) if handler else {"ok": False, "error": f"unknown tool {ev.name}"}
+            result = await handler(**_call_kwargs(handler, ev.args)) if handler else {"ok": False, "error": f"unknown tool {ev.name}"}
         except asyncio.CancelledError:
             result = {"ok": False, "error": "stopped by the user"}
             await self._reply(ev, result)
@@ -368,6 +444,8 @@ class LiveAgent:
                 f = self.refs.get(m.group(3))
                 if f is None:
                     return None, f"unknown ref {m.group(3)}"
+            if self.s.mode == "background":
+                return background_line(line, f.n)
             return line[: m.start()] + f"{f.x} {f.y}" + line[m.end():], None
         frame = self.s.ring.newest()
         p = parse_line(line, width=frame.width if frame else None, height=frame.height if frame else None)
@@ -383,21 +461,24 @@ class LiveAgent:
         return line, None
 
     async def tool_act(self, lines: list[str] | str = ()) -> dict:
-        if isinstance(lines, str):
-            lines = [l for l in lines.splitlines() if l.strip()]
+        lines = _command_lines(lines)
+        if lines is None:
+            return {"ok": False, "error": "lines must be strings"}
         if not lines:
             return {"ok": False, "error": "no lines"}
         done: list[str] = []
         async with self.act_lock:
             for line in lines[:12]:
-                resolved, err = await self._resolve_line(line.strip())
+                resolved, err = await self._resolve_line(line)
                 if err:
                     return {"ok": False, "done": done, "error": err}
                 out = await self.s.live_act([resolved])
                 status = out[-1] if out else "no result"
                 done.append(status)
                 self.last_act_t = self.s.clock.now()
-                if "denied" in status or "error" in status or "skipped" in status or "busy" in status:
+                # Dry-run comes back as `(ok)` or `(ok, simulated)`: that is the
+                # plan, and the client does not inject it. A refusal is not success.
+                if _act_failed(status):
                     return {"ok": False, "done": done, "error": status}
         return {"ok": True, "done": done}
 

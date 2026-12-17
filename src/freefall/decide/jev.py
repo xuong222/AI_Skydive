@@ -73,10 +73,22 @@ class JevDecider:
                 json=body,
                 headers={"Authorization": f"Bearer {key}"},
             )
-            response.raise_for_status()
+            if response.status_code >= 400:
+                raise ValueError(f"Decision service returned HTTP {response.status_code}")
+            try:
+                payload = response.json()
+            except ValueError:
+                raise ValueError("Decision reply is not JSON") from None
+            got = payload.get("answers") if isinstance(payload, dict) else None
+            if not isinstance(got, dict):
+                raise ValueError("Decision reply is not a JSON answers object")
             rows = []
-            for name, row in response.json()["answers"].items():
+            for name, row in got.items():
+                if not isinstance(row, dict) or "type" not in row:
+                    raise ValueError("Invalid decision answer")
                 if row["type"] == "noul":
+                    if "noul" not in row:
+                        raise ValueError("Missing noul in decision answer")
                     row = {"type": "predicate", "probability": row["noul"]}
                 rows.append(dict(row, name=name))
             return answers(questions, rows, self.name, start)

@@ -13,6 +13,10 @@ path = "src/main.rs"
 
 # A window and its own controls. No Graphics.Capture feature and no
 # KeyboardAndMouse feature, so this binary does not link capture or SendInput.
+[dev-dependencies]
+freefall-client-core = { path = "../core" }
+freefall-windows = { path = "../windows" }
+
 [target.'cfg(windows)'.dependencies]
 windows = { workspace = true, features = [
   "Win32_Foundation",

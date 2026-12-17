@@ -21,7 +21,7 @@ from ..act.mapping import Mapping
 from ..clock import ActionTiming, SessionClock
 from ..commands import (
     GUIDE_VERBS, MAX_LABEL_CHARS, MUTATING, NORM1000, Command, LineParser, Rejected, coordinate_space, element_name,
-    parse_line, quote,
+    element_role, parse_line, quote,
 )
 from ..decide import base as dq
 from ..decide.base import Decider
@@ -67,10 +67,21 @@ class BrainConfig:
     background: bool = False
 
 
-# Shortcuts the system handles, not the app in front (macOS names).
+# Shortcuts the system handles, not the app in front.
+# macOS names: Spotlight and the app switcher. On Windows Alt is `option`
+# and the Windows key is `cmd` (see act.keys).
 GLOBAL_COMBOS = [
     {"cmd", "space"}, {"cmd", "option", "space"}, {"control", "space"},
     {"cmd", "tab"}, {"cmd", "shift", "tab"},
+]
+WINDOWS_GLOBAL_COMBOS = [
+    {"option", "tab"}, {"option", "shift", "tab"},  # Alt+Tab
+    {"control", "escape"},  # Start menu
+    {"cmd"},  # Windows key opens Start
+    {"cmd", "r"},  # Win+R
+    {"cmd", "d"},  # Win+D, show desktop
+    {"cmd", "e"},  # Win+E
+    {"cmd", "l"},  # Win+L, lock
 ]
 
 
@@ -79,15 +90,132 @@ def global_shortcut(cmd: Command) -> bool:
     if cmd.verb != "press":
         return False
     keys = {k.removeprefix("right") if k.startswith("right") and k != "right" else k for k in cmd.args["keys"]}
-    return keys in GLOBAL_COMBOS
+    if keys in GLOBAL_COMBOS:
+        return True
+    return sys.platform == "win32" and keys in WINDOWS_GLOBAL_COMBOS
+
+
+# Roles a `type #N` can write. Windows UI Automation reports a text box as
+# `field`; macOS names stay AXTextField and friends until element_role.
+_TEXT_ROLES = {"field", "textfield", "textarea", "searchfield", "combobox"}
+# Caret motion only. Delete, Return and the Windows key are not in here, so a
+# background rewrite cannot turn them into a no-op.
+_CARET_KEYS = {"up", "down", "left", "right", "home", "end", "pageup", "pagedown"}
+_CARET_MODS = {"shift", "control", "rightshift", "rightcontrol"}
+
+
+def window_closed_without_a_later_frame(closed: bool, frame_t: float | None, dispatch_t: float | None) -> bool:
+    """A bound window that closed sends no further frame.
+
+    Private capture refuses a frame when the target has no window, so the
+    picture still on hand is from before the close. That is the window having
+    gone, not a screenshot of it still open.
+    """
+    if not closed or dispatch_t is None:
+        return False
+    return frame_t is None or frame_t <= dispatch_t + 0.05
+
+
+def _closes_window(cmd: Command) -> bool:
+    if cmd.verb != "press":
+        return False
+    keys = set(cmd.args.get("keys") or [])
+    return keys in ({"option", "f4"}, {"rightoption", "f4"})
+
+
+def _text_field(el: dict) -> bool:
+    return element_role(el) in _TEXT_ROLES and el.get("enabled") is not False
+
+
+def _close_corner(table, x: float, y: float) -> bool:
+    """True when the point is the caption close button of a window-sized element.
+
+    A custom window often has one field covering the whole window and no close
+    button in the accessibility tree. Pressing that field only focuses it.
+    """
+    n = _hit_element(table, x, y)
+    if n is None:
+        return False
+    el = table.get(n)
+    if not isinstance(el, dict):
+        return False
+    area = table.width * table.height
+    if area <= 0 or el["w"] * el["h"] < 0.7 * area:
+        return False
+    return x >= el["x"] + el["w"] - 80 and el["y"] <= y < el["y"] + 48
+
+
+def _hit_element(table, x: float, y: float) -> int | None:
+    """Smallest enabled element whose rect contains the point, or None."""
+    hits = []
+    for n, el in table.elements.items():
+        if el.get("enabled") is False:
+            continue
+        if el["x"] <= x < el["x"] + el["w"] and el["y"] <= y < el["y"] + el["h"]:
+            hits.append((el["w"] * el["h"], n))
+    if not hits:
+        return None
+    return min(hits)[1]
+
+
+def _type_target(table, last_field: int | None) -> int | None:
+    """The field a bare `type` should use: the one just focused, else the largest."""
+    if last_field is not None:
+        el = table.get(last_field)
+        if isinstance(el, dict) and _text_field(el):
+            return last_field
+    fields = [(el["w"] * el["h"], -n, n) for n, el in table.elements.items() if _text_field(el)]
+    if not fields:
+        return None
+    return max(fields)[2]
+
+
+def background_command(cmd: Command, table, last_field: int | None) -> str | None:
+    """Element line a background pixel command should become, or None.
+
+    Background clients reject clicks, bare typing and key presses
+    (`background acts only through accessibility`). A click on a listed
+    element becomes `press #N`. A click on the close button of a window-sized
+    element becomes `press alt+f4`. Bare `type` becomes `type #N` on the text
+    field just pressed, or the largest one. Caret keys such as ctrl+end do
+    not move the pointer and do not change text, so they become a short wait
+    and the following `type #N` still appends. A click on nothing, and any
+    press that is not caret motion, stay as written.
+    """
+    if table is None:
+        return None
+    if cmd.verb in {"click", "double"}:
+        # The top-right of a window-sized element is the close button. Pressing
+        # the element only focuses it. Alt+F4 closes that window.
+        if sys.platform == "win32" and _close_corner(table, cmd.args["x"], cmd.args["y"]):
+            return "press alt+f4"
+        n = _hit_element(table, cmd.args["x"], cmd.args["y"])
+        return None if n is None else f"press #{n}"
+    if cmd.verb == "type":
+        n = _type_target(table, last_field)
+        return None if n is None else f"type #{n} {quote(cmd.args['text'])}"
+    if cmd.verb == "press":
+        keys = list(cmd.args.get("keys") or [])
+        body = [k for k in keys if k not in _CARET_MODS]
+        if body and all(k in _CARET_KEYS for k in body) and set(keys) <= (_CARET_KEYS | _CARET_MODS):
+            return "wait 1"
+    return None
+
+
+def _app_stem(name: str) -> str:
+    stem = name.strip().lower().removesuffix(".exe").removesuffix(".app").strip()
+    if stem in {"记事本", "notepad"}:
+        return "notepad"
+    return stem
 
 
 def same_app(opened: str, front: str) -> bool:
     """Is `front` (the frontmost app's name) what `open "opened"` asked for?
-    Loose: "Chrome" matches "Google Chrome"; a folder opens in Finder."""
-    a = opened.strip().lower().removesuffix(".app").strip()
-    b = front.strip().lower().removesuffix(".app").strip()
-    return bool(a and b) and (a in b or b in a or b == "finder")
+    Loose: "Chrome" matches "Google Chrome"; a folder opens in Finder.
+    记事本 and Notepad are the same app."""
+    a = _app_stem(opened)
+    b = _app_stem(front)
+    return bool(a and b) and (a == b or a in b or b in a or b == "finder")
 
 
 @dataclass
@@ -192,7 +320,9 @@ class Brain:
         self._inspected = False  # guide: this turn asked to inspect, so another turn follows
         self._showed = False  # guide: this turn had a line that was not refused
         self._refused_turn = False  # background: a global shortcut was refused, skip the rest of the turn
+        self._bg_field: int | None = None  # text field pressed earlier this turn, for a following bare type
         self._opened: str | None = None  # name of the last `open "..."` that ran
+        self._window_closed = False  # alt+f4 was delivered to the bound window
         self.said: list[str] = []  # say lines, in order (guide answers, follow-up context)
         # Verbs this turn ran (refused and denied lines included): a turn of
         # only say (and note/task) lines is a question to the user.
@@ -299,9 +429,13 @@ class Brain:
             else:
                 self._refused_turn = True
                 self.confirmed.append(f"{cmd.as_written} (refused: background mode)")
+                if sys.platform == "win32":
+                    examples = "Alt+Tab, Win+R and the Windows key"
+                else:
+                    examples = "Spotlight (cmd+space) and the app switcher (cmd+tab)"
                 self.feedback.append(
                     f"{cmd.as_written} refused: in Background mode keys reach only the app in front, so system "
-                    "shortcuts like Spotlight (cmd+space) and the app switcher (cmd+tab) do nothing. "
+                    f"shortcuts like {examples} do nothing. "
                     'To launch or switch to an app write open "App Name". The rest of that turn was skipped.')
                 self.print(f"  REFUSED {cmd.raw}: background mode")
                 self._log("background_refused", line=cmd.raw)
@@ -313,6 +447,30 @@ class Brain:
         self.print(f"  REFUSED {cmd.raw}: guide mode")
         self._log("guide_refused", line=cmd.raw)
         self._finish_timing(timing)
+
+    def _as_background(self, cmd: Command) -> Command | None:
+        """Rewrite a pixel line into an element command when the table has one."""
+        if self.table is None or cmd.verb not in {"click", "double", "type", "press"}:
+            return None
+        line = background_command(cmd, self.table, self._bg_field)
+        if line is None or line == cmd.raw:
+            return None
+        parsed = parse_line(
+            line, width=self.table.width, height=self.table.height, elements=self.table, index=cmd.index,
+        )
+        if not isinstance(parsed, Command):
+            return None
+        parsed.source = cmd.as_written
+        return parsed
+
+    def _note_field(self, cmd: Command) -> None:
+        if cmd.verb not in {"el_press", "el_focus", "el_type"}:
+            return
+        el = cmd.args.get("element")
+        if cmd.verb == "el_type" or (isinstance(el, dict) and _text_field(el)):
+            n = cmd.args.get("el")
+            if isinstance(n, int):
+                self._bg_field = n
 
     def _snap(self, cmd: Command) -> Command:
         """`point X Y` on an element of this turn's table becomes `point #N`:
@@ -347,6 +505,17 @@ class Brain:
         if cmd.verb == "inspect":
             self._inspected = True
         cmd = self._snap(cmd)
+        if self.cfg.background:
+            rewritten = self._as_background(cmd)
+            if rewritten is not None:
+                # The assessment already running judged the pixel line. The
+                # element line is a different action and is gated on its own.
+                if assessment is not None:
+                    assessment.cancel()
+                assessment = None
+                cmd = rewritten
+                self.print(f"cmd {timing.turn}.{timing.index}  {cmd.raw}")
+        self._note_field(cmd)
         if cmd.verb == "point":
             if assessment is not None:
                 assessment.cancel()  # each line the pointer returns is gated on its own
@@ -367,7 +536,24 @@ class Brain:
         if assessment is None:
             context = f"Task: {self.task}\nRecent: {'; '.join(self.confirmed[-4:])}"
             assessment = asyncio.ensure_future(self.gate.assess(cmd, frame, context))
-        verdict: Verdict = await self.gate.finalize(cmd, await assessment)
+        assessed: Verdict = await assessment
+        # The risk check is the slow part. The user can take the pointer while
+        # it runs; executing afterwards clicks out from under them. A live
+        # confirmation has not started yet, so skipping here does not drop a
+        # command the user just approved.
+        if self.killswitch.stopped or self.interrupted.is_set():
+            self.confirmed.append(f"{cmd.as_written} (skipped: interrupted)")
+            return
+        verdict: Verdict = await self.gate.finalize(cmd, assessed)
+        # Esc x2 during the confirmation prompt must still win. Typing the
+        # answer itself sets `interrupted`; a recorded approval is not a takeover.
+        # A denial is left to the deny path below so the reason is kept.
+        if verdict.action != "deny" and (
+            self.killswitch.stopped
+            or (self.interrupted.is_set() and "confirmed by user" not in verdict.reason)
+        ):
+            self.confirmed.append(f"{cmd.as_written} (skipped: interrupted)")
+            return
         timing.extra["verdict"] = verdict.action
         if verdict.risk is not None:
             timing.extra["risk"] = round(verdict.risk, 3)
@@ -375,6 +561,7 @@ class Brain:
             timing.extra["risk_backend"] = verdict.backend
         if verdict.action == "deny":
             timing.dispatched_t = self.clock.now()
+            timing.extra["reason"] = verdict.reason
             self.confirmed.append(f"{cmd.as_written} (denied: {verdict.reason})")
             self.print(f"  DENIED {cmd.raw}: {verdict.reason}")
             self._finish_timing(timing)
@@ -395,6 +582,12 @@ class Brain:
         if res.error:
             timing.extra["error"] = res.error
             self.feedback.append(f"{cmd.as_written} failed: {res.error}")
+        elif _closes_window(cmd) and not self.cfg.dry_run:
+            self._window_closed = True
+            self.feedback.append(
+                "alt+f4 was delivered to the window. If that was the whole task, write done. "
+                "Do not press alt+f4 again."
+            )
         self._finish_timing(timing)
 
     async def _point(self, cmd: Command, timing: ActionTiming, frame: Frame) -> None:
@@ -521,10 +714,21 @@ class Brain:
         """Run one planner turn. Returns (#commands, stopped_early)."""
         frames = self.ring.latest(self.cfg.frames_per_turn)
         frame = frames[-1]
+        # Background has just bound an app. The first accessibility table is
+        # still being read; wait for it so type becomes type #N. A client that
+        # never sends tables has no element store, so this does not run there.
+        if self.elements and self.cfg.background and getattr(self.elements, "received", 1) == 0:
+            changed = getattr(self.elements, "_changed", None)
+            if changed is not None:
+                try:
+                    await asyncio.wait_for(changed.wait(), 1.5)
+                except TimeoutError:
+                    pass
         # The element table read for this frame (the client sends it just
         # after the frame); none when the client sends no tables or its newest
         # one is for another frame size.
         self.table = await self.elements.wait_for(frame.seq, frame.width, frame.height) if self.elements else None
+        self._bg_field = None
         table = self.table
         request_t = self.clock.now()
         obs_t = max(frame.t, frame.meta.get("verified_t", frame.t))
@@ -793,6 +997,12 @@ class Brain:
 
     async def _verify_done(self, summary: str) -> float | None:
         await self._settle()  # the done turn may have acted: judge the frame that shows it
+        frame = self.ring.newest()
+        if window_closed_without_a_later_frame(
+            self._window_closed, None if frame is None else frame.t, self._last_dispatch_t
+        ):
+            self.print("step_done: the window closed and no later frame arrived")
+            return 0.95
         if why := self._app_check():
             self.print(f"done refused: {why}")
             self._log("done_check", ok=False, reason=why)

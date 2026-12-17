@@ -376,6 +376,8 @@ def chatgpt_plan_check(cfg: Config, find=None, status=None) -> tuple[str, str | 
     if not codex:
         if issue := chatgpt.ownership_issue():
             return "Codex CLI not found (ownership checks unavailable)", issue if selected else None
+        if block := chatgpt.not_owned_message(cfg):
+            return "Codex CLI refused (not owned by you)", block if selected else None
         return ("Codex CLI not found (optional: lets Freefall use your ChatGPT plan, provider chatgpt:)",
                 chatgpt.INSTALL_HINT if selected else None)
     state = (status or chatgpt.login_status)(codex)
@@ -607,9 +609,9 @@ async def _run_async(args, cfg: Config) -> int:
 async def _voice_start(args, cfg: Config, decider, brain, out):
     """Start the voice pipeline; return the first utterance addressed to us
     (possibly a partial, before the user finished speaking)."""
-    from .audio import VoicePipeline, make_stt, mic_chunks, wav_chunks
+    from .audio import VoicePipeline, load_stt, mic_chunks, wav_chunks
 
-    stt = make_stt(cfg.stt, cfg)
+    stt = load_stt(cfg)
     first: asyncio.Future = asyncio.get_running_loop().create_future()
 
     def on_intent(text: str) -> None:
@@ -640,7 +642,16 @@ async def _voice_start(args, cfg: Config, decider, brain, out):
                 out(f"voice input stopped: {exc}")
         else:
             if not first.done():
-                first.set_result(None)
+                # A transcription failure is not silence. Say so instead of
+                # reporting that nobody addressed the agent.
+                failed = next(
+                    (ev.text for ev in pipe.events if ev.kind == "ignored" and ev.text.startswith("stt failed:")),
+                    None,
+                )
+                if failed:
+                    first.set_exception(RuntimeError(failed))
+                else:
+                    first.set_result(None)
 
     worker = asyncio.create_task(run_pipe())
     brain._voice_task = worker  # type: ignore[attr-defined]
@@ -929,6 +940,15 @@ def cmd_serve(args):
             return 2
     print(f"brain listening on ws://{args.host}:{args.port}/v1/session "
           f"(provider={cfg.provider} decider={cfg.decider})", flush=True)
+    if sys.platform == "win32":
+        import signal
+
+        def _stop(_signum, _frame):
+            raise KeyboardInterrupt
+
+        # CTRL_BREAK otherwise exits the process before serve() deletes the
+        # session and control files.
+        signal.signal(signal.SIGBREAK, _stop)
     try:
         asyncio.run(serve(args.host, args.port, cfg))
     except ValueError as exc:

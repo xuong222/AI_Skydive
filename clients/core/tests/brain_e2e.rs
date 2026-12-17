@@ -91,6 +91,7 @@ fn brain() -> Option<FakeBrain> {
 
 fn run_demo(c: &mut Client<WsTransport>) {
     c.capture_once().unwrap();
+    c.finish_accessibility().unwrap();
     c.send_text("show me a dry run").unwrap();
     let deadline = Instant::now() + Duration::from_secs(20);
     let mut last = Instant::now();
@@ -102,6 +103,7 @@ fn run_demo(c: &mut Client<WsTransport>) {
         }
         if last.elapsed() > Duration::from_millis(500) {
             c.capture_once().unwrap();
+            c.finish_accessibility().unwrap();
             last = Instant::now();
         }
     }
@@ -144,7 +146,7 @@ fn the_binaries_runner_finishes_the_demo() {
 fn private_background_demo_with_the_real_brain_stays_on_the_target() {
     let Some(b) = brain() else { return };
     let (backends, h) = fakes::backends(Some(APP));
-    h.tree.borrow_mut().push(AxNode {
+    h.tree.lock().unwrap().push(AxNode {
         role: "button".into(), title: Some("Search".into()), enabled: true, owner: Some(APP),
         rect: [600, 300, 80, 30], ..Default::default()
     });
@@ -155,6 +157,7 @@ fn private_background_demo_with_the_real_brain_stays_on_the_target() {
     let mut c = Client::new(cfg, t, backends);
     c.start(Duration::from_secs(5)).unwrap();
     c.capture_once().unwrap();
+    c.finish_accessibility().unwrap();
     c.send_text("show me a dry run").unwrap();
     let deadline = Instant::now() + Duration::from_secs(20);
     let mut last = Instant::now();
@@ -166,11 +169,12 @@ fn private_background_demo_with_the_real_brain_stays_on_the_target() {
         }
         if last.elapsed() > Duration::from_millis(500) {
             c.capture_once().unwrap();
+            c.finish_accessibility().unwrap();
             last = Instant::now();
         }
     }
     assert!(h.posted.borrow().is_empty(), "background does not call Input::post");
-    assert!(h.ax_reads.borrow().iter().all(|r| *r == APP));
+    assert!(h.ax_reads.lock().unwrap().iter().all(|r| *r == APP));
     assert!(
         c.results.iter().any(|r| r.error.as_deref().is_some_and(|e| e.contains("through accessibility"))),
         "a pointer command in background fails closed: {:?}",

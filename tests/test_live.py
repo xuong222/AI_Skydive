@@ -55,6 +55,24 @@ def test_match_ax_targets_and_ordinals():
     assert get("the second result in the list") == "result-2"
     assert get("last result") == "result-3"
     assert get("send button") is None
+    windows = [
+        dict(role="button", title="OK", id="ok", x=10, y=10, w=40, h=20),
+        dict(role="field", title="Password", id="pw", x=10, y=40, w=80, h=20),
+    ]
+    assert (match_ax("the button", windows) or ({},))[0].get("id") == "ok"
+    assert (match_ax("OK button", windows) or ({},))[0].get("id") == "ok"
+    assert (match_ax("the Password field", windows) or ({},))[0].get("id") == "pw"
+
+
+def test_background_act_uses_the_element_number():
+    from freefall.live.agent import background_line
+
+    assert background_line('click @"OK"', 4) == ("press #4", None)
+    assert background_line("double @t1", 2) == ("press #2", None)
+    line, err = background_line('scroll @"page" 0 5', 4)
+    assert line is None and err and "scroll" in err
+    line, err = background_line('click @"icon"', None)
+    assert line is None and err and "accessibility" in err
 
 
 def test_voiced_and_resample():
@@ -191,6 +209,20 @@ def test_openai_crops_cannot_outlive_their_screen(monkeypatch):
     assert [json.loads(c.args[0])["type"] for c in second.send.await_args_list] == [
         "session.update", "conversation.item.create"
     ]
+
+
+def test_live_start_without_a_gemini_key_does_not_drop_the_session():
+    async def run():
+        cfg = Config(provider="fake:scripted", decider="local", grounder="", live_provider="gemini-live:gemini-4-live")
+        s = Session(cfg)
+        s.emit = AsyncMock()
+        await s.live_start()
+        assert s.live is None
+        states = [c.kwargs for c in s.emit.await_args_list if c.args and c.args[0] == "live.state"]
+        assert states and states[-1]["on"] is False
+        assert "GEMINI_API_KEY" in states[-1]["error"]
+
+    asyncio.run(run())
 
 
 def local_session():

@@ -51,7 +51,10 @@ make_app() {
   cp "$BIN/$exe" "$app/Contents/MacOS/$name"
   cp "$plist" "$app/Contents/Info.plist"
   if [ -n "$icon" ]; then
-    cp "$icon" "$app/Contents/Resources/$(basename "$icon")"
+    # The sixth argument is the name inside the bundle. CFBundleIconFile is
+    # that name, which can differ from the source file at the repo root.
+    icon_name="${6:-$(basename "$icon")}"
+    cp "$icon" "$app/Contents/Resources/$icon_name"
   fi
   printf 'APPL????' > "$app/Contents/PkgInfo"
   if [ -n "$SIGN_ID" ]; then
@@ -64,7 +67,9 @@ make_app() {
 }
 
 mkdir -p "$OUT"
-make_app "Freefall" FreefallApp Resources/Freefall-Info.plist Resources/Freefall.entitlements Resources/AppIcon.icns
+# freefall.icns is the repo-root icon. The bundle still names it AppIcon.icns
+# because CFBundleIconFile in Freefall-Info.plist is AppIcon.
+make_app "Freefall" FreefallApp Resources/Freefall-Info.plist Resources/Freefall.entitlements ../freefall.icns AppIcon.icns
 make_app "FixtureApp" FixtureApp Resources/FixtureApp-Info.plist Resources/FixtureApp.entitlements
 # Headless client next to the apps, same signature.
 cp "$BIN/freefall-client" "$OUT/freefall-client"

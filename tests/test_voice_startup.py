@@ -1,4 +1,7 @@
 import asyncio
+import math
+import struct
+import wave
 from types import SimpleNamespace
 
 import pytest
@@ -48,5 +51,40 @@ def test_cancelling_voice_startup_stops_the_audio_worker(monkeypatch):
         finally:
             brain._voice_task.cancel()
             await asyncio.gather(brain._voice_task, return_exceptions=True)
+
+    asyncio.run(scenario())
+
+
+def test_voice_startup_reports_transcription_failure(tmp_path, monkeypatch):
+    """A WAV that reaches STT must not look like silence when transcription fails."""
+    path = tmp_path / "tone.wav"
+    rate = 16000
+    n = rate // 2
+    pcm = b"".join(struct.pack("<h", int(8000 * math.sin(2 * math.pi * 440 * i / rate))) for i in range(n))
+    with wave.open(str(path), "wb") as handle:
+        handle.setnchannels(1)
+        handle.setsampwidth(2)
+        handle.setframerate(rate)
+        handle.writeframes(pcm)
+
+    class Boom:
+        name = "boom"
+
+        async def transcribe(self, pcm, rate):
+            raise RuntimeError("STT HTTP 404: not found")
+
+    monkeypatch.setattr(audio, "make_stt", lambda spec, cfg: Boom())
+
+    async def scenario():
+        brain = SimpleNamespace()
+        args = SimpleNamespace(voice_file=str(path))
+        cfg = SimpleNamespace(stt="openai-compatible:deepseek-flash", partial_every_s=10)
+        try:
+            with pytest.raises(RuntimeError, match="STT HTTP 404"):
+                await _voice_start(args, cfg, None, brain, lambda _: None)
+        finally:
+            task = getattr(brain, "_voice_task", None)
+            if task is not None:
+                await asyncio.gather(task, return_exceptions=True)
 
     asyncio.run(scenario())

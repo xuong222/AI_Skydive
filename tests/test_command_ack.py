@@ -73,3 +73,30 @@ def test_only_succeeded_or_omitted_ok_finishes_a_delivered_command():
     planned.ring = planned
     result = asyncio.run(WireSink(planned).execute(parse_line("click 10 20", width=100, height=80), planned.frame))
     assert planned.acted == [] and result.error is None and result.posted_t is not None
+
+
+def test_windows_posted_unverified_finishes_like_macos_omitted_status():
+    """Windows reports a delivered click, open, or key as unverified.
+
+    The macOS client omits status after the same delivery. An unverified
+    result with no posted via is still not done.
+    """
+    for via in ("sendinput", "shell", "focus", "hid-events", "wm-close"):
+        session, result = _run({
+            "cmd_id": "c_000000000001",
+            "ok": True,
+            "at": 1.0,
+            "status": "unverified",
+            "observed": {"via": via},
+        })
+        assert result.error is None and result.posted_t is not None, via
+        assert [row[1] for row in session.acted] == ["click"], via
+
+    bare, result = _run({
+        "cmd_id": "c_000000000001",
+        "ok": True,
+        "at": 1.0,
+        "status": "unverified",
+        "observed": {"via": "ax-value"},
+    })
+    assert bare.acted == [] and result.error == "unverified" and result.posted_t is None

@@ -113,6 +113,19 @@ class DryRunOnly(ValueError):
 
 SCRIPTED_VENDORS = {"fake"}
 
+# macOS returns ok with no status after these. Windows returns unverified.
+POSTED_VIAS = frozenset({"sendinput", "shell", "focus", "hid-events", "pid-events", "workspace", "wm-close"})
+
+
+def _posted_unverified(mode: str, status: str, reply: dict) -> bool:
+    if status != "unverified":
+        return False
+    if mode == "dry-run":
+        return True
+    observed = reply.get("observed")
+    via = observed.get("via") if isinstance(observed, dict) else None
+    return isinstance(via, str) and via in POSTED_VIAS
+
 
 def scripted(spec: str | None) -> bool:
     """True for providers that replay a fixed script instead of looking at the screen."""
@@ -169,16 +182,19 @@ class WireSink(Executor):
             return ExecResult(
                 cmd, error=(reply or {}).get("error") or "no acknowledgement"
             )
-        # status omitted: ok true still means the command finished (older clients).
-        # succeeded is the only explicit outcome that finishes the step.
+        # status omitted: ok true still means the command finished (older clients,
+        # including the macOS app). succeeded is an explicit finished step.
         # accepted / unverified were delivered, but the action is not done and
-        # its side effects are not recorded. A dry-run plan is unverified
-        # because nothing was injected; that is the whole script, not a failure.
+        # its side effects are not recorded, unless this is a dry-run plan
+        # (nothing was injected) or a via the macOS client reports as ok with
+        # no status: sendinput, shell, focus, hid-events, pid-events, workspace.
+        # Windows names those deliveries unverified. Treating that as a failure
+        # aborts the task on the first click or open.
         status = reply.get("status")
-        if status in ("accepted", "unverified"):
-            if s.mode == "dry-run" and status == "unverified":
-                return ExecResult(cmd, posted_t=s.clock.now())
+        if status in ("accepted", "unverified") and not _posted_unverified(s.mode, status, reply):
             return ExecResult(cmd, error=status)
+        if s.mode == "dry-run" and status == "unverified":
+            return ExecResult(cmd, posted_t=s.clock.now())
         if cmd.verb in MUTATING:
             s.acted.append((s.clock.now(), cmd.verb, cmd.raw))
         if cmd.verb == "scroll":  # "again" / "a little more" repeat it (instant.py)
@@ -220,7 +236,8 @@ class SessionBrain(Brain):
                 if not await s.ring.wait_for(lambda f: f.seq > frame.seq, 5):
                     self.killswitch.trigger("no fresh frame")
             else:
-                self.killswitch.trigger("command failed or denied")
+                detail = error or timing.extra.get("reason") or "denied"
+                self.killswitch.trigger(f"command failed or denied: {detail}"[:240])
 
     async def report(self, timing):
         c = timing.clocks()

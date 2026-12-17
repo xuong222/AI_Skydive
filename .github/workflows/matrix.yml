@@ -26,9 +26,6 @@ jobs:
     name: Brain tests (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
     timeout-minutes: 30
-    # Windows and Linux report but do not block until the Windows control
-    # channel and test helpers land (public PR 41); then drop this line.
-    continue-on-error: ${{ matrix.os != 'macos-latest' }}
     strategy:
       fail-fast: false
       matrix:

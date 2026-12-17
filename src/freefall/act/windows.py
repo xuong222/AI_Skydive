@@ -6,6 +6,7 @@ tell agent input from real user input, like kCGEventSourceUserData on macOS.
 from __future__ import annotations
 
 import ctypes
+import math
 import time
 from ctypes import wintypes
 
@@ -94,12 +95,23 @@ def _key_input(vk: int = 0, scan: int = 0, flags: int = 0) -> INPUT:
 
 
 def normalize_absolute(x: float, y: float, left: int, top: int, width: int, height: int) -> tuple[int, int]:
-    """Virtual-screen pixel -> SendInput ABSOLUTE 0..65535 coordinates."""
+    """Virtual-screen pixel -> SendInput absolute coordinate.
+
+    Windows turns that coordinate back into a pixel with
+    ``pixel = dx * span / 65536`` (integer truncation) across the virtual
+    screen. Aim at the center of the pixel that contains ``value`` so the
+    cursor lands on it; values outside the span clamp to the nearest edge.
+    """
 
     def axis(value: float, origin: int, span: int) -> int:
         if span <= 1:
             return 0
-        scaled = round((value - origin) * 65535 / (span - 1))
+        pixel = math.floor(value) - origin
+        if pixel < 0:
+            return 0
+        if pixel >= span:
+            return 65535
+        scaled = math.ceil(((pixel + 0.5) * 65536.0 / span) - 0.5)
         return max(0, min(65535, int(scaled)))
 
     return axis(x, left, width), axis(y, top, height)
@@ -127,9 +139,28 @@ VK_NAMES.update(
     }
 )
 
+# Scan codes with an E0 prefix. MapVirtualKey's VSC_EX form reports that prefix
+# for volume and the left/right-distinguished modifiers; arrows and delete are
+# extended too, but that API leaves their high byte at 0.
 EXTENDED_VKS = frozenset(
-    {0x2D, 0x2E, 0x24, 0x23, 0x21, 0x22, 0x25, 0x26, 0x27, 0x28, 0x90, 0x2C, 0x91, 0x5B, 0x5C, 0xA3, 0xA5}
+    {
+        0x2D, 0x2E, 0x24, 0x23, 0x21, 0x22, 0x25, 0x26, 0x27, 0x28, 0x90, 0x2C, 0x91,
+        0x5B, 0x5C, 0xA3, 0xA5, 0xAD, 0xAE, 0xAF,
+    }
 )
+
+# VkKeyScanW high byte: shift, ctrl, alt. Left-hand virtual keys satisfy each.
+_LAYOUT_MODS = (
+    ("shift", 0x01, 0xA0),
+    ("ctrl", 0x02, 0xA2),
+    ("alt", 0x04, 0xA4),
+)
+_MOD_VK = {name: vk for name, _bit, vk in _LAYOUT_MODS}
+_MOD_OF_KEY = {
+    "shift": "shift", "rightshift": "shift",
+    "control": "ctrl", "rightcontrol": "ctrl",
+    "option": "alt", "rightoption": "alt",
+}
 
 BUTTON_DOWN = {"left": MOUSEEVENTF_LEFTDOWN, "right": MOUSEEVENTF_RIGHTDOWN, "middle": MOUSEEVENTF_MIDDLEDOWN}
 BUTTON_UP = {"left": MOUSEEVENTF_LEFTUP, "right": MOUSEEVENTF_RIGHTUP, "middle": MOUSEEVENTF_MIDDLEUP}
@@ -143,6 +174,11 @@ class WindowsBackend:
         self._user32 = ctypes.WinDLL("user32", use_last_error=True)
         self._user32.SendInput.argtypes = [wintypes.UINT, ctypes.POINTER(INPUT), ctypes.c_int]
         self._user32.SendInput.restype = wintypes.UINT
+        self._user32.VkKeyScanW.argtypes = [wintypes.WCHAR]
+        self._user32.VkKeyScanW.restype = ctypes.c_short
+        self._mods_down: set[str] = set()
+        self._synth_mods: dict[str, list[str]] = {}
+        self._down_vk: dict[str, int] = {}
 
     def _dispatch(self, inputs: list[INPUT]) -> None:
         if not inputs:
@@ -177,6 +213,71 @@ class WindowsBackend:
             flags |= KEYEVENTF_EXTENDEDKEY
         return [_key_input(vk=vk, scan=scan, flags=flags)]
 
+    def _ensure_key_state(self) -> None:
+        # Tests build the backend with __new__ and never call __init__.
+        if not hasattr(self, "_mods_down"):
+            self._mods_down = set()
+            self._synth_mods = {}
+            self._down_vk = {}
+
+    def _layout_stroke(self, key: str) -> tuple[int, int]:
+        """(virtual key, VkKeyScan modifier mask) for `key`.
+
+        Letters and digits stay on the fixed VK table. Punctuation is asked of
+        the active layout, because '+' is Shift+the same key as '=' on a US
+        keyboard and other layouts move these characters.
+        """
+        scan_fn = getattr(self._user32, "VkKeyScanW", None)
+        if len(key) == 1 and not key.isalnum() and scan_fn is not None:
+            scanned = int(scan_fn(key))
+            if scanned != -1:
+                return scanned & 0xFF, (scanned >> 8) & 0x07
+        vk = VK_NAMES.get(key)
+        if vk is None:
+            raise ValueError(f"unavailable key on Windows: {key!r}")
+        return vk, 0
+
+    def _key_events(self, key: str, up: bool) -> list[INPUT]:
+        """Inputs for one key edge. State is committed only after SendInput accepts them."""
+        self._ensure_key_state()
+        if up:
+            vk = self._down_vk.get(key)
+            synth = list(self._synth_mods.get(key, []))
+            if vk is None:
+                vk, _mask = self._layout_stroke(key)
+                synth = []
+            inputs = self._vk_inputs(vk, up=True)
+            for name in reversed(synth):
+                inputs += self._vk_inputs(_MOD_VK[name], up=True)
+            self._key_plan = ("up", key, 0, synth)
+            return inputs
+        vk, mask = self._layout_stroke(key)
+        missing = [name for name, bit, _vk in _LAYOUT_MODS if mask & bit and name not in self._mods_down]
+        inputs: list[INPUT] = []
+        for name in missing:
+            inputs += self._vk_inputs(_MOD_VK[name], up=False)
+        inputs += self._vk_inputs(vk, up=False)
+        self._key_plan = ("down", key, vk, missing)
+        return inputs
+
+    def _commit_key(self) -> None:
+        kind, key, vk, extra = self._key_plan
+        group = _MOD_OF_KEY.get(key)
+        if kind == "up":
+            self._down_vk.pop(key, None)
+            self._synth_mods.pop(key, None)
+            for name in extra:
+                self._mods_down.discard(name)
+            if group:
+                self._mods_down.discard(group)
+            return
+        self._down_vk[key] = vk
+        if extra:
+            self._synth_mods[key] = list(extra)
+            self._mods_down.update(extra)
+        if group:
+            self._mods_down.add(group)
+
     def post(self, e: OSEvent) -> None:
         if e.kind == "sleep":
             time.sleep(e.ms / 1000.0)
@@ -206,10 +307,9 @@ class WindowsBackend:
             self._dispatch(inputs)
             return
         if e.kind in {"key_down", "key_up"}:
-            vk = VK_NAMES.get(e.key or "")  # already canonicalized by the parser
-            if vk is None:
-                raise ValueError(f"unavailable key on Windows: {e.key!r}")
-            self._dispatch(self._vk_inputs(vk, up=e.kind == "key_up"))
+            events = self._key_events(e.key or "", up=e.kind == "key_up")
+            self._dispatch(events)
+            self._commit_key()
             return
         if e.kind == "unicode":
             units = (e.text or "").encode("utf-16-le")

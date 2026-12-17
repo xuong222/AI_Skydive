@@ -294,8 +294,9 @@ def load_config(path: str | Path | None = None, overrides: dict[str, Any] | None
         if path is None and not p.is_file():
             continue
         try:
-            with p.open("rb") as fh:
-                data = tomllib.load(fh)
+            # utf-8-sig: Notepad's "UTF-8" save writes a BOM, which tomllib rejects
+            # as an invalid statement. ASCII and ordinary UTF-8 are unchanged.
+            data = tomllib.loads(p.read_bytes().decode("utf-8-sig"))
             if path is None and p == CWD_CONFIG:
                 data = _untrusted(data)
             _apply(cfg, data)

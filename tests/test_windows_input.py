@@ -49,15 +49,23 @@ def test_key_map_covers_shared_key_names():
     assert W.VK_NAMES["escape"] == 0x1B and W.VK_NAMES["return"] == 0x0D
 
 
+def windows_pixel(absolute: int, span: int) -> int:
+    """SendInput turns an absolute coordinate back into a pixel with truncating division."""
+    return (absolute * span) // 65536
+
+
 def test_normalize_absolute_handles_multi_monitor_and_clamps():
     from freefall.act.windows import normalize_absolute
 
-    assert normalize_absolute(0, 0, 0, 0, 1920, 1080) == (0, 0)
-    assert normalize_absolute(1919, 1079, 0, 0, 1920, 1080) == (65535, 65535)
-    assert normalize_absolute(0, 0, -1920, -200, 3200, 1280) == (
-        round(1920 * 65535 / 3199),
-        round(200 * 65535 / 1279),
-    )
+    # Absolute 0 is the left edge. Aim at the center of pixel 0 so truncation lands on it.
+    assert normalize_absolute(0, 0, 0, 0, 1920, 1080) == (17, 30)
+    assert windows_pixel(17, 1920) == 0 and windows_pixel(30, 1080) == 0
+    # 65535 is the far edge, past the last pixel of a 1920x1080 screen.
+    assert normalize_absolute(1919, 1079, 0, 0, 1920, 1080) == (65519, 65506)
+    assert windows_pixel(65519, 1920) == 1919 and windows_pixel(65506, 1080) == 1079
+    # This monitor sits at virtual-screen pixel (1920, 200).
+    assert normalize_absolute(0, 0, -1920, -200, 3200, 1280) == (39332, 10266)
+    assert windows_pixel(39332, 3200) == 1920 and windows_pixel(10266, 1280) == 200
     assert normalize_absolute(-9999, 9999, 0, 0, 1920, 1080) == (0, 65535)
 
 
@@ -72,8 +80,8 @@ def test_mouse_move_is_absolute_virtual_desk_and_tagged(backend):
     inp = sent[0][0]
     assert inp.type == W.INPUT_MOUSE
     assert inp.mi.dwFlags == (W.MOUSEEVENTF_MOVE | W.MOUSEEVENTF_ABSOLUTE | W.MOUSEEVENTF_VIRTUALDESK)
-    assert inp.mi.dx == round(959.5 * 65535 / 1919)
-    assert inp.mi.dy == round(539.5 * 65535 / 1079)
+    assert inp.mi.dx == 32751 and windows_pixel(32751, 1920) == 959
+    assert inp.mi.dy == 32738 and windows_pixel(32738, 1080) == 539
     assert inp.mi.dwExtraInfo == OUR_TAG
 
 

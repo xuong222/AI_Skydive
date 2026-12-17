@@ -1,8 +1,8 @@
 <h1 align="center">
   <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="assets/freefall-logo-dark.png">
-    <source media="(prefers-color-scheme: light)" srcset="assets/freefall-logo-light.png">
-    <img src="assets/freefall-logo-light.png" alt="Freefall" width="320">
+    <source media="(prefers-color-scheme: dark)" srcset="freefall-logo-dark.png">
+    <source media="(prefers-color-scheme: light)" srcset="freefall-logo-light.png">
+    <img src="freefall-logo-light.png" alt="Freefall" width="320">
   </picture>
 </h1>
 
@@ -373,7 +373,7 @@ Report vulnerabilities privately; see [SECURITY.md](SECURITY.md).
 
 **The app says it cannot find its brain.** Run `make app` in the Freefall folder (it records where the brain lives), then click Retry. `make doctor` explains anything else that is missing.
 
-**Windows or Linux?** Not yet. Freefall is macOS 14 or later. Windows is in progress: an experimental, untested Windows CLI exists for contributors, see [issue #63](https://github.com/walidboulanouar/freefall/issues/63).
+**Windows or Linux?** Linux is not ready. On Windows the `freefall` command does a full-screen dry run, and `--live` types with the real pointer. `freefall-windows` is the client that captures one app, reads its UI Automation tree, and acts in the background without moving the pointer. `--mode drive --yes-drive` is the opt-in that moves the pointer; Esc twice stops it. `freefall-windows app` adds the tray, the disclosure, the confirmation bar, the companion mark and spoken replies. `clients/windows/packaging/make_msi.py` builds an MSI that puts `freefall-windows` and `freefall-brain` on your PATH.
 
 ## Roadmap
 

@@ -14,10 +14,26 @@ from urllib.parse import urlsplit, urlunsplit
 from websockets.asyncio.client import connect, unix_connect
 from websockets.asyncio.server import serve, unix_serve
 
+# Ports bound by the Windows loopback test server. NoNetwork-style guards
+# treat a connect to one of these as the in-process session, not the network.
+_local_ports: set[int] = set()
+
 
 def socket_dir() -> TemporaryDirectory:
     """A temporary directory for test sockets: /tmp on POSIX keeps paths short."""
     return TemporaryDirectory(dir=None if sys.platform == "win32" else "/tmp")
+
+
+def local_test_endpoint(address) -> bool:
+    """True when `address` is this process's Windows loopback test server."""
+    if not isinstance(address, tuple) or len(address) < 2:
+        return False
+    host, port = address[0], address[1]
+    if isinstance(host, bytes):
+        host = host.decode("ascii", "replace")
+    if isinstance(port, str) and port.isdigit():
+        port = int(port)
+    return isinstance(port, int) and host in {"127.0.0.1", "::1"} and port in _local_ports
 
 
 @asynccontextmanager
@@ -30,13 +46,19 @@ async def ws_endpoint(handler, path):
 
     async with serve(handler, "127.0.0.1", 0) as server:
         port = server.sockets[0].getsockname()[1]
+        _local_ports.add(port)
+        try:
 
-        def connect_to(uri: str):
-            parts = urlsplit(uri)
-            return connect(urlunsplit((parts.scheme, f"127.0.0.1:{port}", parts.path, parts.query, parts.fragment)),
-                           proxy=None)
+            def connect_to(uri: str):
+                parts = urlsplit(uri)
+                return connect(
+                    urlunsplit((parts.scheme, f"127.0.0.1:{port}", parts.path, parts.query, parts.fragment)),
+                    proxy=None,
+                )
 
-        yield connect_to
+            yield connect_to
+        finally:
+            _local_ports.discard(port)
 
 
 @asynccontextmanager

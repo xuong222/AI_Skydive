@@ -1,0 +1,10 @@
+# GNU ld drops the Rust runtime's kernel32 heap imports when the Windows
+# client also imports kernel32.dll through raw-dylib. The process then crashes
+# on its first allocation, and a double-clicked console window just closes.
+# These three symbols pull the real imports back in.
+[target.x86_64-pc-windows-gnu]
+rustflags = [
+  "-C", "link-arg=-Wl,-u,GetProcessHeap",
+  "-C", "link-arg=-Wl,-u,HeapAlloc",
+  "-C", "link-arg=-Wl,-u,HeapFree",
+]

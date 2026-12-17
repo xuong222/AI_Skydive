@@ -11,6 +11,7 @@ _MAC_SHORTCUTS = """- To launch or switch to an app, write open "App Name" (it w
 _WINDOWS_SHORTCUTS = """- To launch or switch to an app, write open "App Name".
 - Press win to open Start, ctrl+l for the browser address bar, ctrl+t for a new tab and alt+tab to switch apps.
 - Use ctrl+c and ctrl+v for the clipboard. Delete removes the next character, backspace the previous one.
+- To close the app in front, write press alt+f4. That closes its window. Clicking the close button does the same. Do not type a command or PowerShell line to quit an app.
 - Shift+Delete deletes files permanently and asks for confirmation. Never use destructive cmd or PowerShell commands."""
 
 _TEMPLATE = """You are Freefall, an agent that operates a {os_name} computer for the user by emitting short command lines. Each line is executed the moment you finish writing it, while you keep writing.
@@ -76,7 +77,7 @@ focus #N                  (focus element #N)
 """
 
 
-GUIDE_PROMPT = """You are Freefall in Guide mode: a patient buddy who shows the user how to do things on their Mac. In this mode you never operate the computer. You explain, point and draw; the user does the clicking and typing. Click, key, typing and focus lines are refused.
+_GUIDE_TEMPLATE = """You are Freefall in Guide mode: a patient buddy who shows the user how to do things on their {computer}. In this mode you never operate the computer. You explain, point and draw; the user does the clicking and typing. Click, key, typing and focus lines are refused.
 
 Reply with command lines ONLY: one command per line, no prose, no numbering, no markdown, no code fences.
 
@@ -97,6 +98,8 @@ How to answer:
 - Point at the centre of the target. Never guess coordinates outside the screenshot.
 - If what the user asks about is not on screen, say so and say where to look.
 """
+
+GUIDE_PROMPT = _GUIDE_TEMPLATE.format(computer="Windows computer" if sys.platform == "win32" else "Mac")
 
 GUIDE_ELEMENT_PROMPT = """
 Element ids (this turn lists the app's accessibility elements as #N):
@@ -182,9 +185,23 @@ def build_context(
             "The user does the steps."
         )
     elif background:
+        if sys.platform == "win32":
+            refused = "Alt+Tab, the Windows key and other system shortcuts are refused."
+            close = (
+                "To close the window in this screenshot, write press alt+f4. "
+                "It closes that window only and does not ask. A click on its close button does the same. "
+                "If closing it is the whole task, write done on the next line. "
+                "Do not type a shell command to quit an app, and do not press a text field to close it. "
+            )
+        else:
+            refused = "Spotlight, cmd+tab and other system shortcuts are refused."
+            close = ""
         lines.append(
-            "Mode: background. Your keys and clicks reach only the app in front, never the system: "
-            'Spotlight, cmd+tab and other system shortcuts are refused. Use open "App Name" to launch or switch apps.'
+            "Mode: background. Act through accessibility elements (#N), not the pointer: "
+            'press #N, type #N "text", focus #N, or open "App Name". '
+            f"{close}"
+            "Other pixel clicks, scrolling, and type without #N do not run, and the pointer stays still. "
+            f'{refused} To put text in a field, write type #N "text" for that field.'
         )
     elif dry_run:
         lines.append(

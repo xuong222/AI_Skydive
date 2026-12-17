@@ -51,8 +51,17 @@ class OpenAIDecisions:
             headers={"Authorization": f"Bearer {key}"},
             timeout=httpx.Timeout(30.0, connect=10.0),
         )
-        response.raise_for_status()
-        return answers(questions, response.json()["answers"], self.name, start)
+        # The status line only. The body can echo the request, including the key,
+        # and a missing `answers` used to escape as KeyError.
+        if response.status_code >= 400:
+            raise ValueError(f"Decision service returned HTTP {response.status_code}")
+        try:
+            payload = response.json()
+        except ValueError:
+            raise ValueError("Decision reply is not JSON") from None
+        if not isinstance(payload, dict) or "answers" not in payload:
+            raise ValueError("Decision reply is not a JSON answers object")
+        return answers(questions, payload["answers"], self.name, start)
 
 
 def create(model, config):

@@ -180,40 +180,65 @@ class OpenAIRealtimeBackend:
     async def events(self) -> AsyncIterator[LiveEvent]:
         while True:
             try:
-                ev = json.loads(await self._ws.recv())
+                raw = await self._ws.recv()
             except ConnectionClosed as exc:
                 yield LiveEvent("error", text=f"closed ({exc.code})")
                 yield LiveEvent("closed")
                 return
-            kind = ev.get("type", "")
-            if kind in ("response.output_text.delta", "response.output_audio_transcript.delta"):
-                yield LiveEvent("transcript_out", text=ev.get("delta", ""))
-            elif kind == "response.output_audio.delta":
-                yield LiveEvent("audio_out", audio=base64.b64decode(ev.get("delta", "")))
-            elif kind == "conversation.item.input_audio_transcription.delta":
-                yield LiveEvent("transcript_in", text=ev.get("delta", ""))
-            elif kind == "conversation.item.input_audio_transcription.completed":
-                yield LiveEvent("transcript_in", text=ev.get("transcript", ""), final=True)
-            elif kind == "input_audio_buffer.speech_started":
-                yield LiveEvent("activity", active=True)
-            elif kind == "input_audio_buffer.speech_stopped":
-                yield LiveEvent("activity", active=False)
-            elif kind == "response.function_call_arguments.done":
-                try:
-                    args = json.loads(ev.get("arguments") or "{}")
-                except ValueError:
-                    args = {"_raw": ev.get("arguments")}
-                yield LiveEvent("tool_call", call_id=ev.get("call_id", ""), name=ev.get("name", ""), args=args)
-            elif kind == "response.done":
-                resp = ev.get("response") or {}
-                if resp.get("status") == "cancelled":
-                    yield LiveEvent("interrupted")
-                if resp.get("usage"):
-                    yield LiveEvent("usage", usage=usage_from(resp["usage"]))
-                yield LiveEvent("turn_complete")
-            elif kind == "error":
-                err = ev.get("error") or {}
-                yield LiveEvent("error", text=str(err.get("code") or err.get("message") or "error"))
+            except asyncio.CancelledError:
+                raise
+            try:
+                ev = json.loads(raw)
+            except (ValueError, TypeError, UnicodeError):
+                yield LiveEvent("error", text="ignored a live message that was not JSON")
+                continue
+            if not isinstance(ev, dict):
+                yield LiveEvent("error", text="ignored a live message that was not an object")
+                continue
+            try:
+                kind = ev.get("type", "")
+                if kind in ("response.output_text.delta", "response.output_audio_transcript.delta"):
+                    yield LiveEvent("transcript_out", text=ev.get("delta", ""))
+                elif kind == "response.output_audio.delta":
+                    yield LiveEvent("audio_out", audio=base64.b64decode(ev.get("delta") or ""))
+                elif kind == "conversation.item.input_audio_transcription.delta":
+                    yield LiveEvent("transcript_in", text=ev.get("delta", ""))
+                elif kind == "conversation.item.input_audio_transcription.completed":
+                    yield LiveEvent("transcript_in", text=ev.get("transcript", ""), final=True)
+                elif kind == "input_audio_buffer.speech_started":
+                    yield LiveEvent("activity", active=True)
+                elif kind == "input_audio_buffer.speech_stopped":
+                    yield LiveEvent("activity", active=False)
+                elif kind == "response.function_call_arguments.done":
+                    raw_args = ev.get("arguments") if ev.get("arguments") is not None else "{}"
+                    if isinstance(raw_args, dict):
+                        args = raw_args
+                    else:
+                        try:
+                            args = json.loads(raw_args or "{}")
+                        except (ValueError, TypeError):
+                            args = {"_raw": raw_args}
+                    if not isinstance(args, dict):
+                        args = {"_raw": raw_args}
+                    yield LiveEvent("tool_call", call_id=str(ev.get("call_id") or ""), name=str(ev.get("name") or ""), args=args)
+                elif kind == "response.done":
+                    resp = ev.get("response") or {}
+                    if isinstance(resp, dict) and resp.get("status") == "cancelled":
+                        yield LiveEvent("interrupted")
+                    if isinstance(resp, dict) and resp.get("usage"):
+                        yield LiveEvent("usage", usage=usage_from(resp["usage"]))
+                    yield LiveEvent("turn_complete")
+                elif kind == "error":
+                    err = ev.get("error") or {}
+                    if not isinstance(err, dict):
+                        err = {}
+                    yield LiveEvent("error", text=str(err.get("code") or err.get("message") or "error"))
+            except asyncio.CancelledError:
+                raise
+            except (ValueError, TypeError, UnicodeError):
+                # A bad audio delta or usage field used to kill this generator,
+                # which left the socket open and the session looking alive.
+                yield LiveEvent("error", text="ignored a live event that could not be read")
 
     async def close(self) -> None:
         cm, self._cm, self._ws = self._cm, None, None

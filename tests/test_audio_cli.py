@@ -253,3 +253,345 @@ def test_hosted_openai_stt_still_needs_a_key(monkeypatch):
 
     with pytest.raises(RuntimeError, match="no API key for STT openai:gpt-4o-mini-transcribe"):
         _stt_capture(monkeypatch, "openai:gpt-4o-mini-transcribe")
+    with pytest.raises(RuntimeError, match="OPENAI_API_KEY"):
+        _stt_capture(monkeypatch, "openai:gpt-4o-mini-transcribe")
+
+
+_STT_ENV = (
+    "OPENAI_API_KEY",
+    "ANTHROPIC_API_KEY",
+    "CLAUDE_API_KEY",
+    "GEMINI_API_KEY",
+    "GOOGLE_API_KEY",
+    "OPENROUTER_API_KEY",
+    "DEEPSEEK_API_KEY",
+    "OPENAI_COMPATIBLE_API_KEY",
+    "GROQ_API_KEY",
+    "DEEPGRAM_API_KEY",
+    "DASHSCOPE_API_KEY",
+    "TYPESAFE_API_KEY",
+    "FREEFALL_DEXTER_KEY",
+    "FREEFALL_DEEPSEEK_BASE_URL",
+    "FREEFALL_OPENAI_BASE_URL",
+    "FREEFALL_GEMINI_BASE_URL",
+    "FREEFALL_STT",
+)
+
+
+def _clear_stt_env(monkeypatch):
+    for name in _STT_ENV:
+        monkeypatch.delenv(name, raising=False)
+
+
+def _deepseek_client(monkeypatch, handler):
+    from unittest.mock import patch
+
+    import httpx
+
+    from freefall.audio import stt as stt_mod
+
+    mock_client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    return stt_mod, patch.object(stt_mod, "client", return_value=mock_client), mock_client
+
+
+def test_deepseek_stt_posts_wav_and_reads_text(monkeypatch):
+    from freefall.config import Config
+
+    _clear_stt_env(monkeypatch)
+    monkeypatch.setenv("DEEPSEEK_API_KEY", "test-key")
+    seen = {}
+
+    def handler(req):
+        import httpx
+
+        seen["url"] = str(req.url)
+        seen["auth"] = req.headers.get("authorization")
+        seen["body"] = req.content
+        return httpx.Response(200, json={"request_id": "req_1", "text": " open notes ", "duration_ms": 400})
+
+    stt_mod, patched, mock_client = _deepseek_client(monkeypatch, handler)
+    try:
+        with patched:
+            rec = stt_mod.make_stt("deepseek", Config())
+            text = asyncio.run(rec.transcribe(tone(0.1), RATE))
+            bare = stt_mod.make_stt("deepseek:", Config())
+            assert bare.name == "deepseek" and bare.partials is False
+    finally:
+        asyncio.run(mock_client.aclose())
+
+    assert text == "open notes"
+    assert seen["url"] == "https://api.deepseek.com/v1/tools/asr"
+    assert seen["auth"] == "Bearer test-key"
+    assert b'name="file"' in seen["body"]
+    assert b'filename="audio.wav"' in seen["body"]
+    assert b'name="model"' not in seen["body"]
+    assert b"RIFF" in seen["body"] and b"WAVE" in seen["body"]
+    assert b"test-key" not in seen["body"]
+
+
+def test_deepseek_stt_uses_the_host_of_a_custom_base_url(monkeypatch):
+    import httpx
+
+    from freefall.config import Config
+
+    _clear_stt_env(monkeypatch)
+    monkeypatch.setenv("DEEPSEEK_API_KEY", "test-key")
+    seen = {}
+
+    def handler(req):
+        seen["url"] = str(req.url)
+        return httpx.Response(200, json={"text": "ok"})
+
+    stt_mod, patched, mock_client = _deepseek_client(monkeypatch, handler)
+    cfg = Config()
+    cfg.base_urls["deepseek"] = "https://asr.example.com/v1"
+    try:
+        with patched:
+            rec = stt_mod.make_stt("deepseek", cfg)
+            text = asyncio.run(rec.transcribe(tone(0.05), RATE))
+    finally:
+        asyncio.run(mock_client.aclose())
+    assert text == "ok"
+    assert seen["url"] == "https://asr.example.com/v1/tools/asr"
+
+
+def test_deepseek_stt_missing_key_names_the_env(monkeypatch):
+    import pytest
+
+    from freefall.audio import stt as stt_mod
+    from freefall.config import Config
+
+    _clear_stt_env(monkeypatch)
+    called = {"n": 0}
+
+    def handler(_req):
+        import httpx
+
+        called["n"] += 1
+        return httpx.Response(200, json={"text": "nope"})
+
+    _stt_mod, patched, mock_client = _deepseek_client(monkeypatch, handler)
+    try:
+        with patched:
+            rec = stt_mod.make_stt("deepseek", Config())
+            with pytest.raises(RuntimeError, match="DEEPSEEK_API_KEY"):
+                asyncio.run(rec.transcribe(tone(0.05), RATE))
+            assert asyncio.run(rec.transcribe(b"", 24000)) == ""
+    finally:
+        asyncio.run(mock_client.aclose())
+    assert called["n"] == 0
+
+
+def test_deepseek_stt_refuses_audio_over_120_seconds_locally(monkeypatch):
+    import pytest
+
+    from freefall.audio import stt as stt_mod
+    from freefall.config import Config
+
+    _clear_stt_env(monkeypatch)
+    monkeypatch.setenv("DEEPSEEK_API_KEY", "test-key")
+    called = {"n": 0}
+
+    def handler(_req):
+        import httpx
+
+        called["n"] += 1
+        return httpx.Response(200, json={"text": "too long"})
+
+    stt_mod, patched, mock_client = _deepseek_client(monkeypatch, handler)
+    rate = 200
+    try:
+        with patched:
+            rec = stt_mod.make_stt("deepseek", Config())
+            with pytest.raises(RuntimeError, match="120 seconds"):
+                asyncio.run(rec.transcribe(b"\x01\x00" * (121 * rate), rate))
+            assert asyncio.run(rec.transcribe(b"\x01\x00" * (120 * rate), rate)) == "too long"
+    finally:
+        asyncio.run(mock_client.aclose())
+    assert called["n"] == 1
+
+
+def test_deepseek_stt_scrubs_the_key_from_an_http_error(monkeypatch):
+    import httpx
+    import pytest
+
+    from freefall.audio import stt as stt_mod
+    from freefall.config import Config
+
+    _clear_stt_env(monkeypatch)
+    monkeypatch.setenv("DEEPSEEK_API_KEY", "test-key")
+
+    def handler(_req):
+        return httpx.Response(401, json={"error": {"message": "rejected test-key"}})
+
+    stt_mod, patched, mock_client = _deepseek_client(monkeypatch, handler)
+    try:
+        with patched:
+            rec = stt_mod.make_stt("deepseek", Config())
+            with pytest.raises(RuntimeError) as caught:
+                asyncio.run(rec.transcribe(tone(0.05), RATE))
+    finally:
+        asyncio.run(mock_client.aclose())
+    message = str(caught.value)
+    assert message.startswith("DeepSeek speech: HTTP 401:")
+    assert "test-key" not in message
+    assert "[redacted]" in message
+    banner = stt_mod.user_stt_error(caught.value)
+    assert banner.startswith("Cannot transcribe: DeepSeek speech: HTTP 401:")
+    assert "test-key" not in banner
+    assert "Traceback" not in banner
+
+
+def test_default_stt_uses_deepseek_when_that_is_the_only_key(monkeypatch):
+    from freefall.audio import load_stt
+    from freefall.audio import stt as stt_mod
+    from freefall.config import Config
+
+    _clear_stt_env(monkeypatch)
+    monkeypatch.setenv("DEEPSEEK_API_KEY", "test-key")
+    cfg = Config()
+    cfg.provider = "deepseek:deepseek-flash"
+    assert cfg.stt == "openai:gpt-4o-mini-transcribe"
+    assert stt_mod.resolve_stt_spec(cfg) == "deepseek"
+    assert load_stt(cfg).name == "deepseek"
+    cfg.provider = "openrouter:google/gemini-3.1-flash-lite"
+    assert stt_mod.resolve_stt_spec(cfg) == "deepseek"
+
+
+def test_default_stt_prefers_the_planner_when_that_vendor_can_hear(monkeypatch):
+    from freefall.audio import stt as stt_mod
+    from freefall.config import Config
+
+    _clear_stt_env(monkeypatch)
+    monkeypatch.setenv("DEEPSEEK_API_KEY", "test-key")
+    monkeypatch.setenv("GEMINI_API_KEY", "test-key")
+    cfg = Config()
+    cfg.provider = "gemini:gemini-3.1-flash-lite"
+    assert stt_mod.resolve_stt_spec(cfg) == "gemini:gemini-3.5-flash-lite"
+
+
+def test_default_stt_keeps_openai_when_its_key_exists(monkeypatch):
+    from freefall.audio import stt as stt_mod
+    from freefall.config import Config
+
+    _clear_stt_env(monkeypatch)
+    monkeypatch.setenv("OPENAI_API_KEY", "test-key")
+    monkeypatch.setenv("DEEPSEEK_API_KEY", "test-key")
+    cfg = Config()
+    cfg.provider = "deepseek:deepseek-flash"
+    assert stt_mod.resolve_stt_spec(cfg) == "openai:gpt-4o-mini-transcribe"
+
+
+def test_explicit_openai_stt_is_not_replaced_by_deepseek(monkeypatch):
+    import pytest
+
+    from freefall.audio import stt as stt_mod
+    from freefall.config import Config
+
+    _clear_stt_env(monkeypatch)
+    monkeypatch.setenv("DEEPSEEK_API_KEY", "test-key")
+    cfg = Config()
+    cfg.provider = "deepseek:deepseek-flash"
+    cfg.stt = "openai:gpt-4o-transcribe"
+    assert stt_mod.resolve_stt_spec(cfg) == "openai:gpt-4o-transcribe"
+    with pytest.raises(RuntimeError, match="OPENAI_API_KEY"):
+        asyncio.run(stt_mod.make_stt(stt_mod.resolve_stt_spec(cfg), cfg).transcribe(tone(0.05), RATE))
+
+
+def test_default_stt_without_any_key_names_the_missing_keys(monkeypatch):
+    import pytest
+
+    from freefall.audio import stt as stt_mod
+    from freefall.config import Config
+
+    _clear_stt_env(monkeypatch)
+    cfg = Config()
+    with pytest.raises(RuntimeError, match="DEEPSEEK_API_KEY") as caught:
+        stt_mod.resolve_stt_spec(cfg)
+    assert "OPENAI_API_KEY" in str(caught.value)
+    banner = stt_mod.user_stt_error(caught.value)
+    assert banner.startswith("Cannot transcribe: no speech-to-text key")
+
+
+def test_deepseek_partials_are_not_sent_until_the_utterance_ends(monkeypatch, tmp_path):
+    import httpx
+
+    from freefall.audio import VoicePipeline
+    from freefall.config import Config
+
+    _clear_stt_env(monkeypatch)
+    monkeypatch.setenv("DEEPSEEK_API_KEY", "test-key")
+    calls = {"n": 0}
+
+    def handler(_req):
+        calls["n"] += 1
+        return httpx.Response(200, json={"request_id": "r", "text": "open the notes please", "duration_ms": 800})
+
+    stt_mod, patched, mock_client = _deepseek_client(monkeypatch, handler)
+    path = tmp_path / "talk.wav"
+    write_wav(path, silence(0.2) + tone(1.0) + silence(0.8), RATE)
+
+    async def paced():
+        async for chunk in wav_chunks(path, realtime=False):
+            yield chunk
+            await asyncio.sleep(0)
+
+    class Counting:
+        name = "counting"
+
+        def __init__(self):
+            self.calls = 0
+
+        async def transcribe(self, pcm, rate):
+            self.calls += 1
+            return "open the notes please"
+
+    finals = []
+    others = []
+    counting = Counting()
+    try:
+        with patched:
+            rec = stt_mod.make_stt("deepseek", Config())
+            pipe = VoicePipeline(rec, None, partial_every_s=0, on_final=finals.append)
+            asyncio.run(pipe.run(paced()))
+            pipe2 = VoicePipeline(counting, None, partial_every_s=0, on_final=others.append)
+            asyncio.run(pipe2.run(paced()))
+    finally:
+        asyncio.run(mock_client.aclose())
+    assert calls["n"] == 1
+    assert finals == ["open the notes please"]
+    assert counting.calls > 1
+    assert others == ["open the notes please"]
+
+
+def test_released_mic_chunks_are_one_transcript(monkeypatch):
+    """The brain transcribes the whole released utterance once, the same string a task starts from."""
+    from freefall.config import Config
+
+    _clear_stt_env(monkeypatch)
+    monkeypatch.setenv("DEEPSEEK_API_KEY", "test-key")
+    calls = {"n": 0}
+
+    def handler(req):
+        import httpx
+
+        calls["n"] += 1
+        body = req.content
+        assert b'name="file"' in body and b"RIFF" in body and b"WAVE" in body
+        assert b'name="model"' not in body
+        assert b"test-key" not in body
+        return httpx.Response(200, json={"request_id": "req_talk", "text": " Hello, this is a test. ", "duration_ms": 2800})
+
+    stt_mod, patched, mock_client = _deepseek_client(monkeypatch, handler)
+    # Short packets, the size the microphone queues, including a tail under 40 ms.
+    packets = [tone(0.01) for _ in range(8)] + [tone(0.004)]
+    pcm = b"".join(packets)
+    try:
+        with patched:
+            rec = stt_mod.make_stt("deepseek", Config())
+            text = asyncio.run(rec.transcribe(pcm, RATE))
+    finally:
+        asyncio.run(mock_client.aclose())
+    assert calls["n"] == 1
+    assert text == "Hello, this is a test."
+    assert rec.partials is False

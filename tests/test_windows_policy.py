@@ -1,5 +1,6 @@
 """Exercise Windows command handling on every CI host without touching the desktop."""
 import asyncio
+import sys
 from types import SimpleNamespace
 
 import pytest
@@ -64,6 +65,20 @@ def test_windows_prompt_preserves_coordinate_space_and_pointer():
     assert "Windows" in text and "ctrl+l" in text and "alt+tab" in text
     assert "Spotlight" not in text and "cmd+" not in text and "macOS" not in text
     assert prompt.GRID_NOTE in text and prompt.POINT_PROMPT in text
+
+
+def test_dexter_handshake_names_this_platform():
+    import msgpack
+
+    from freefall.point import wire
+
+    body = msgpack.unpackb(wire.config("0"))
+    if sys.platform == "win32":
+        assert body["platform"] == "windows"
+    elif sys.platform.startswith("linux"):
+        assert body["platform"] == "linux"
+    else:
+        assert body["platform"] == "macos"
 
 
 def test_windows_capture_never_silently_ignores_exclusions():

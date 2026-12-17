@@ -47,6 +47,17 @@ pub fn loopback_addr(url: &str) -> Result<SocketAddr, String> {
     Ok(addr)
 }
 
+/// `/c/Users/...` or `/cygdrive/c/Users/...`. A normal path such as `/tmp/home` is not one of these.
+fn msys_home(home: &OsStr) -> bool {
+    let text = home.to_string_lossy();
+    let rest = text.strip_prefix('/').unwrap_or(&text);
+    if let Some(drive) = rest.strip_prefix("cygdrive/") {
+        return drive.chars().next().is_some_and(|c| c.is_ascii_alphabetic()) && drive.chars().nth(1) == Some('/');
+    }
+    let mut chars = rest.chars();
+    matches!((chars.next(), chars.next()), (Some(c), Some('/')) if c.is_ascii_alphabetic())
+}
+
 fn nonempty(value: Option<&OsStr>) -> Option<&OsStr> {
     value.filter(|v| !v.is_empty())
 }
@@ -58,7 +69,12 @@ pub fn session_directory_from(session_dir: Option<&OsStr>, home: Option<&OsStr>,
         return Ok(PathBuf::from(dir));
     }
     if let Some(home) = nonempty(home) {
-        return Ok(PathBuf::from(home).join(".freefall"));
+        // Git Bash sets HOME to `/c/Users/...`, which is not a Windows path.
+        // Python's home directory on Windows is USERPROFILE. Prefer that when
+        // HOME is an MSYS path so both sides read the same session file.
+        if !(msys_home(home) && nonempty(profile).is_some()) {
+            return Ok(PathBuf::from(home).join(".freefall"));
+        }
     }
     if let Some(profile) = nonempty(profile) {
         return Ok(PathBuf::from(profile).join(".freefall"));
@@ -229,6 +245,9 @@ mod tests {
         assert_eq!(session_directory_from(Some(OsStr::new("/tmp/sessions")), Some(home.as_os_str()), Some(profile.as_os_str())).unwrap(), PathBuf::from("/tmp/sessions"));
         assert_eq!(session_directory_from(None, Some(home.as_os_str()), Some(profile.as_os_str())).unwrap(), home.join(".freefall"));
         assert_eq!(session_directory_from(None, None, Some(profile.as_os_str())).unwrap(), profile.join(".freefall"));
+        let msys = OsStr::new("/c/Users/xuong");
+        assert_eq!(session_directory_from(None, Some(msys), Some(profile.as_os_str())).unwrap(), profile.join(".freefall"));
+        assert_eq!(session_directory_from(None, Some(OsStr::new("/cygdrive/c/Users/xuong")), Some(profile.as_os_str())).unwrap(), profile.join(".freefall"));
         assert!(session_directory_from(None, None, None).is_err());
     }
 

@@ -38,7 +38,7 @@ pub const WHEEL_DELTA: i64 = 120;
 pub const MODIFIER_VKS: [u16; 5] = [0x10, 0x11, 0x12, 0x5B, 0x5C];
 
 const NAMED: &[(&str, u16)] = &[
-    ("delete", 0x08), ("backspace", 0x08), ("tab", 0x09), ("return", 0x0D), ("enter", 0x0D),
+    ("delete", 0x2E), ("backspace", 0x08), ("tab", 0x09), ("return", 0x0D), ("enter", 0x0D),
     ("capslock", 0x14), ("escape", 0x1B), ("esc", 0x1B), ("space", 0x20), ("pageup", 0x21),
     ("pagedown", 0x22), ("end", 0x23), ("home", 0x24), ("left", 0x25), ("up", 0x26), ("right", 0x27),
     ("down", 0x28), ("forwarddelete", 0x2E), ("help", 0x2F), ("cmd", 0x5B), ("win", 0x5B),
@@ -48,7 +48,7 @@ const NAMED: &[(&str, u16)] = &[
 ];
 
 const EXTENDED: &[&str] = &[
-    "pageup", "pagedown", "end", "home", "left", "up", "right", "down", "forwarddelete", "cmd", "win",
+    "pageup", "pagedown", "end", "home", "left", "up", "right", "down", "delete", "forwarddelete", "cmd", "win",
     "rightcmd", "rightcontrol", "rightoption", "mute", "volumedown", "volumeup",
 ];
 
@@ -245,20 +245,31 @@ struct SysInput {
     bits: InputBits,
 }
 
+fn blank_input() -> SysInput {
+    // Keyboard records are smaller than the mouse half of the INPUT union.
+    // SendInput reads the whole struct, so the tail and the padding after
+    // `kind` have to be zero rather than leftover stack bytes.
+    unsafe { std::mem::zeroed() }
+}
+
 fn to_sys(records: &[Record]) -> Vec<SysInput> {
     let mut out = Vec::new();
     for record in records {
         let extra = EVENT_TAG as usize;
         match *record {
             Record::Sleep { .. } => {}
-            Record::Mouse { dx, dy, data, flags } => out.push(SysInput {
-                kind: INPUT_MOUSE,
-                bits: InputBits { mouse: MouseBits { dx, dy, data: data as u32, flags, time: 0, extra } },
-            }),
-            Record::Key { vk, scan, flags } => out.push(SysInput {
-                kind: INPUT_KEYBOARD,
-                bits: InputBits { key: KeyBits { vk, scan, flags, time: 0, extra } },
-            }),
+            Record::Mouse { dx, dy, data, flags } => {
+                let mut input = blank_input();
+                input.kind = INPUT_MOUSE;
+                input.bits.mouse = MouseBits { dx, dy, data: data as u32, flags, time: 0, extra };
+                out.push(input);
+            }
+            Record::Key { vk, scan, flags } => {
+                let mut input = blank_input();
+                input.kind = INPUT_KEYBOARD;
+                input.bits.key = KeyBits { vk, scan, flags, time: 0, extra };
+                out.push(input);
+            }
         }
     }
     out
@@ -277,6 +288,7 @@ fn blocked(env: &PostEnv<'_>) -> Option<&'static str> {
     match env.mode {
         Mode::DryRun => Some(ERR_DRY_RUN),
         Mode::Background => Some(ERR_BACKGROUND),
+        Mode::Guide => Some("guide_mode: Guide never acts"),
         Mode::Drive if env.stopped => Some(ERR_STOPPED),
         Mode::Drive if !env.foreign_modifiers.is_empty() => Some(ERR_MODIFIER),
         Mode::Drive => None,
@@ -302,7 +314,8 @@ impl Held {
         self.keys.is_empty() && self.buttons.is_empty()
     }
 
-    #[cfg(test)]
+    /// Key names in press order. Buttons stay out: their wire names are
+    /// `button:left` and the brain reads `held` as key names.
     fn names(&self) -> Vec<String> {
         self.keys.iter().map(|k| k.name.clone()).collect()
     }
@@ -450,6 +463,24 @@ fn release_of_presses(events: &[PlannedEvent], layout: &mut dyn FnMut(char) -> R
     tmp.release_plan().1
 }
 
+fn expand_release_all(events: &[PlannedEvent], held: &Held) -> Vec<PlannedEvent> {
+    let mut out = Vec::with_capacity(events.len());
+    for event in events {
+        match event {
+            PlannedEvent::KeyUp { key } if key == "all" => {
+                for button in held.buttons.iter().rev() {
+                    out.push(PlannedEvent::MouseUp { button: *button });
+                }
+                for key in held.keys.iter().rev() {
+                    out.push(PlannedEvent::KeyUp { key: key.name.clone() });
+                }
+            }
+            other => out.push(other.clone()),
+        }
+    }
+    out
+}
+
 fn dispatch(
     held: &Held,
     records: &[Record],
@@ -498,9 +529,12 @@ pub fn post_drive(
         cache.push((c, got.clone()));
         got
     };
-    let recs = records_resolved(events, env.screen, &mut memo)?;
+    // `release all` is one KeyUp named "all". Expand it before the records
+    // are built, so every key and button this backend still holds goes up.
+    let events = expand_release_all(events, held);
+    let recs = records_resolved(&events, env.screen, &mut memo)?;
     let snapshot = held.clone();
-    held.apply(events, &mut memo)?;
+    held.apply(&events, &mut memo)?;
     if let Err(e) = dispatch(held, &recs, send, sleep_ms) {
         *held = snapshot;
         return Err(e);
@@ -545,6 +579,9 @@ struct Inner {
 pub struct DriveInput {
     inner: Arc<Inner>,
     hook: Mutex<Option<std::thread::JoinHandle<()>>>,
+    /// Lets a unit test read staged key names without a hook thread.
+    #[cfg(test)]
+    hooks_for_test: std::sync::atomic::AtomicBool,
 }
 
 impl DriveInput {
@@ -566,6 +603,8 @@ impl DriveInput {
                 posting: std::sync::atomic::AtomicBool::new(false),
             }),
             hook: Mutex::new(None),
+            #[cfg(test)]
+            hooks_for_test: std::sync::atomic::AtomicBool::new(false),
         }
     }
 
@@ -760,6 +799,33 @@ impl DriveInput {
     fn drive(&self, _events: &[PlannedEvent]) -> Result<&'static str, String> {
         Err("SendInput is unavailable".into())
     }
+
+    /// The listen-only hooks are installed when this input owns the hook
+    /// thread. A unit test can mark the same bit without `SetWindowsHookEx`.
+    fn hooks_installed(&self) -> bool {
+        if lock(&self.hook).is_some() {
+            return true;
+        }
+        #[cfg(test)]
+        {
+            self.hooks_for_test.load(std::sync::atomic::Ordering::SeqCst)
+        }
+        #[cfg(not(test))]
+        {
+            false
+        }
+    }
+
+    /// Record hook state without installing global hooks or starting the
+    /// hook thread. Tests use this so a key name can be read with no desktop.
+    #[cfg(test)]
+    fn stage_held(&self, events: &[PlannedEvent]) {
+        self.hooks_for_test.store(true, std::sync::atomic::Ordering::SeqCst);
+        lock(&self.inner.state)
+            .held
+            .apply(events, &mut |_| unreachable!("staged keys do not need a layout"))
+            .unwrap();
+    }
 }
 
 impl Drop for DriveInput {
@@ -780,14 +846,51 @@ impl Input for DriveInput {
     }
 
     fn post(&mut self, events: &[PlannedEvent], mode: Mode, _target: Option<TargetBinding>) -> Result<&'static str, String> {
+        // The session runs this on `freefall-input`. Drive mode reaches
+        // `drive`, and that path's sleeps and SendInput stay on that worker.
+        // This is not the session thread and not `freefall-uia`.
         // Dry-run and background return here. Neither arm calls SendInput or
         // PostMessage. Background acts only through accessibility.
         match mode {
             Mode::DryRun => Err(ERR_DRY_RUN.into()),
             Mode::Background => Err(ERR_BACKGROUND.into()),
+            Mode::Guide => Err("guide_mode: Guide never acts".into()),
             Mode::Drive => self.drive(events),
         }
     }
+
+    fn arm_hooks(&mut self) -> Result<(), String> {
+        self.start_hooks()
+    }
+
+    fn set_busy(&mut self, busy: bool) {
+        DriveInput::set_busy(self, busy);
+    }
+
+    fn take_notices(&mut self) -> Vec<freefall_client_core::backend::InputNotice> {
+        self.take_stops()
+            .into_iter()
+            .map(|stop| freefall_client_core::backend::InputNotice {
+                kill: stop.kind == StopKind::Escape,
+                released: stop.released,
+            })
+            .collect()
+    }
+
+    fn held_keys(&self) -> Vec<String> {
+        // Reading must not call start_hooks. Dry-run and background never
+        // arm the listen-only hooks, so they report nothing held.
+        if !self.hooks_installed() {
+            return Vec::new();
+        }
+        lock(&self.inner.state).held.names()
+    }
+}
+
+/// Post one key the stop hook will treat as the user's. Tests use this for Esc.
+#[cfg(windows)]
+pub fn send_user_key(vk: u16, up: bool) -> Result<(), String> {
+    win::send_user_key(vk, up)
 }
 
 #[cfg(windows)]
@@ -901,12 +1004,26 @@ mod win {
         #[cfg(test)]
         SENDS.fetch_add(1, Ordering::SeqCst);
         let n = u32::try_from(inputs.len()).map_err(|_| "too many input records".to_string())?;
-        let sent = unsafe { SendInput(n, inputs.as_ptr(), i32::try_from(std::mem::size_of::<SysInput>()).unwrap_or(i32::MAX)) };
+        let sent = unsafe { SendInput(n, inputs.as_ptr(), i32::try_from(std::mem::size_of::<super::SysInput>()).unwrap_or(i32::MAX)) };
         if sent == n {
             return Ok(());
         }
         let err = unsafe { GetLastError() };
         Err(format!("SendInput queued {sent} of {n} (win32 {err})"))
+    }
+
+    /// One key with no agent tag, so the stop hook treats it as the user.
+    pub(super) fn send_user_key(vk: u16, up: bool) -> Result<(), String> {
+        let flags = if up { super::KEYEVENTF_KEYUP } else { 0 };
+        let mut input = super::blank_input();
+        input.kind = super::INPUT_KEYBOARD;
+        input.bits.key = super::KeyBits { vk, scan: 0, flags, time: 0, extra: 0 };
+        let sent = unsafe { SendInput(1, &input, i32::try_from(std::mem::size_of::<SysInput>()).unwrap_or(i32::MAX)) };
+        if sent == 1 {
+            Ok(())
+        } else {
+            Err("could not post the user key".into())
+        }
     }
 
     #[cfg(test)]
@@ -1047,6 +1164,12 @@ mod tests {
 
     #[test]
     fn named_letters_function_and_layout_keys() {
+        assert_eq!(virtual_key("delete").unwrap(), Vk::Code(0x2E));
+        assert_eq!(virtual_key("backspace").unwrap(), Vk::Code(0x08));
+        assert_eq!(virtual_key("forwarddelete").unwrap(), Vk::Code(0x2E));
+        assert!(is_extended("delete") && !is_extended("backspace"));
+        let del = records(&[PlannedEvent::KeyDown { key: "delete".into() }], [0, 0, 1920, 1080]).unwrap();
+        assert_eq!(del, vec![Record::Key { vk: 0x2E, scan: 0, flags: KEYEVENTF_EXTENDEDKEY }]);
         assert_eq!(virtual_key("return").unwrap(), Vk::Code(0x0D));
         assert_eq!(virtual_key("cmd").unwrap(), Vk::Code(0x5B));
         assert_eq!(virtual_key("a").unwrap(), Vk::Code(0x41));
@@ -1096,6 +1219,32 @@ mod tests {
     }
 
     #[test]
+    fn release_all_lifts_the_keys_and_buttons_this_backend_holds() {
+        let mut held = Held::default();
+        held.apply(
+            &[PlannedEvent::KeyDown { key: "shift".into() }, PlannedEvent::MouseDown { button: Button::Left }],
+            &mut |_| unreachable!(),
+        )
+        .unwrap();
+        let mut ups = Vec::new();
+        post_drive(
+            &[PlannedEvent::KeyUp { key: "all".into() }],
+            &drive_env(&[]),
+            &mut held,
+            &mut |_, batch| {
+                ups.extend(batch.iter().cloned());
+                Ok(())
+            },
+            &mut |_| {},
+            &mut |_| unreachable!(),
+        )
+        .unwrap();
+        assert!(held.is_empty());
+        assert!(ups.iter().any(|r| matches!(r, Record::Mouse { flags, .. } if *flags == buttons(Button::Left).1)));
+        assert!(ups.iter().any(|r| matches!(r, Record::Key { flags, .. } if flags & KEYEVENTF_KEYUP != 0)));
+    }
+
+    #[test]
     fn sendinput_struct_matches_the_win32_layout_and_carries_the_tag() {
         if cfg!(target_pointer_width = "64") {
             assert_eq!(size_of::<SysInput>(), 40);
@@ -1114,6 +1263,11 @@ mod tests {
         assert_eq!(inputs.len(), 2, "sleep is not a SendInput record");
         let key = unsafe { inputs[0].bits.key };
         assert_eq!((inputs[0].kind, key.vk, key.extra), (INPUT_KEYBOARD, 0x41, EVENT_TAG as usize));
+        // The key record is shorter than INPUT. The bytes past it are what
+        // SendInput would read, and they have to be zero.
+        let key_end = std::mem::offset_of!(SysInput, bits) + size_of::<KeyBits>();
+        let bytes = unsafe { std::slice::from_raw_parts(std::ptr::from_ref(&inputs[0]).cast::<u8>(), size_of::<SysInput>()) };
+        assert!(bytes[key_end..].iter().all(|&b| b == 0), "keyboard INPUT tail is uninitialized");
         let mouse = unsafe { inputs[1].bits.mouse };
         assert_eq!((inputs[1].kind, mouse.data, mouse.extra), (INPUT_MOUSE, -240i32 as u32, EVENT_TAG as usize));
         assert_eq!(SENDINPUT_VIA, "sendinput");
@@ -1301,5 +1455,25 @@ mod tests {
         assert_eq!(HOOK_WM_MOUSEWHEEL, WM_MOUSEWHEEL);
         assert_eq!(HOOK_WM_XBUTTONDOWN, WM_XBUTTONDOWN);
         assert_eq!(HOOK_WM_MOUSEHWHEEL, WM_MOUSEHWHEEL);
+    }
+
+    #[test]
+    fn drive_input_with_no_hooks_reports_no_held_keys() {
+        let mut input = DriveInput::new();
+        assert!(Input::held_keys(&input).is_empty());
+        let down = [
+            PlannedEvent::KeyDown { key: "shift".into() },
+            PlannedEvent::MouseDown { button: Button::Left },
+        ];
+        assert!(Input::post(&mut input, &down, Mode::DryRun, None).is_err());
+        assert!(Input::post(&mut input, &down, Mode::Background, None).is_err());
+        assert!(Input::held_keys(&input).is_empty());
+        assert!(lock(&input.hook).is_none());
+        assert!(hooked().is_none(), "reading held keys must not install hooks");
+
+        input.stage_held(&down);
+        assert_eq!(Input::held_keys(&input), vec!["shift".to_string()]);
+        assert!(lock(&input.hook).is_none(), "staging a key must not start the hook thread");
+        assert!(hooked().is_none(), "staging a key must not install global hooks");
     }
 }

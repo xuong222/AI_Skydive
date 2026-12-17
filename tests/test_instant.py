@@ -1,26 +1,27 @@
 """Instant commands: matched before any model call, run through the safety
-gate and the session's mode. No TCP, no model, no key, no real input."""
+gate and the session's mode. No model, no key, no real input."""
 
 import asyncio
 import json
 import socket
 import statistics
+import sys
 import time
 from contextlib import asynccontextmanager
 from io import BytesIO
-from tempfile import TemporaryDirectory
 
 import pytest
 from PIL import Image
-from websockets.asyncio.client import unix_connect
-from websockets.asyncio.server import unix_serve
+
+from ws_test_server import local_test_endpoint, socket_dir, ws_connection
 
 from freefall import instant
 from freefall.commands import Command, Rejected, parse_line
 from freefall.config import Config
 from freefall.safety.gate import SafetyGate
 from freefall.server import Hub
-from freefall.server.session import HEADER
+from freefall.server.session import HEADER, Session
+from freefall.types import Frame
 
 
 # ------------------------------------------------------------------ grammar
@@ -35,8 +36,8 @@ from freefall.server.session import HEADER
         ("please scroll down.", "scroll", dict(dy=360)),
         ("next tab", "press", dict(keys=("control", "tab"))),
         ("go to the previous tab", "press", dict(keys=("control", "shift", "tab"))),
-        ("zoom in", "press", dict(keys=("cmd", "="))),
-        ("zoom out", "press", dict(keys=("cmd", "-"))),
+        ("zoom in", "press", dict(keys=("control", "=") if sys.platform == "win32" else ("cmd", "="))),
+        ("zoom out", "press", dict(keys=("control", "-") if sys.platform == "win32" else ("cmd", "-"))),
         ("press cmd+t", "press", dict(keys=("cmd", "t"))),
         ("press command shift t", "press", dict(keys=("cmd", "shift", "t"))),
         ("press return", "press", dict(keys=("return",))),
@@ -99,10 +100,13 @@ def test_again_and_a_little_more_only_within_15_s_of_a_scroll():
 
 def test_plan_lines_parse_and_pass_through_the_gate():
     lines = []
-    for text in ["scroll down", "next tab", "zoom in", "press cmd+t", "type hi", "open Safari"]:
+    for text in ["scroll down", "next tab", "zoom in", "zoom out", "press cmd+t", "type hi", "open Safari"]:
         lines += instant.plan(instant.match(text), 640, 400)
+    zoom_in = "press control+=" if sys.platform == "win32" else "press cmd+="
+    zoom_out = "press control+-" if sys.platform == "win32" else "press cmd+-"
     assert lines == [
-        "scroll 320 200 0 360", "press control+tab", "press cmd+=", "press cmd+t", 'type "hi"', 'open "Safari"',
+        "scroll 320 200 0 360", "press control+tab", zoom_in, zoom_out,
+        "press cmd+t", 'type "hi"', 'open "Safari"',
     ]
     for line in lines:
         assert isinstance(parse_line(line, width=640, height=400), Command)
@@ -147,6 +151,26 @@ def test_pointer_maps_through_region_or_display():
     assert instant.pointer_in_frame(float("nan"), 1, F, displays) is None
 
 
+def test_pointer_px_falls_back_to_the_latest_client_state_pointer():
+    """A spoken or typed click has no pointer on the request. The latest
+    client.state pointer is already on the session; an illegal value is not a point."""
+    s = Session(Config())
+    try:
+        s.displays = {7: {"id": 7, "width_pt": 64, "height_pt": 48, "scale": 2, "origin": [100, 50]}}
+        frame = Frame(b"", 128, 96, 0.0, meta={"display": 7})
+        s.request_pointer = None
+        s.state["pointer"] = {"x": 110, "y": 60}
+        assert s.pointer_px(frame) == (20, 20)
+        # The request's own legal pointer wins over client.state.
+        s.request_pointer = {"x": 132.0, "y": 74.0}
+        assert s.pointer_px(frame) == (64, 48)
+        s.request_pointer = None
+        s.state["pointer"] = {"x": "110", "y": 60}
+        assert s.pointer_px(frame) is None
+    finally:
+        s.tasks.close()
+
+
 # ------------------------------------------------------------- session wire
 def frame(seq=17):
     buf = BytesIO()
@@ -167,30 +191,65 @@ async def until(ws, kind, **fields):
                 return data
 
 
+def _loopback(address) -> bool:
+    if not isinstance(address, tuple) or len(address) < 2:
+        return False
+    host = address[0]
+    if isinstance(host, bytes):
+        host = host.decode("ascii", "replace")
+    return host in {"127.0.0.1", "::1"}
+
+
 class NoNetwork:
-    """Fails and counts any attempt to reach the network (unix sockets pass)."""
+    """Fails and counts any attempt to reach the network.
+
+    Unix sockets pass. On Windows, asyncio's self-pipe is a loopback
+    socketpair, and the in-process session server is loopback TCP; those
+    are the local transport, not a network call. A numeric IP skips
+    getaddrinfo, and the proactor connects it with ConnectEx, so that
+    path is checked too.
+    """
 
     def __init__(self, monkeypatch):
         self.calls = []
+        self._self_pipe = 0
         real_connect = socket.socket.connect
         real_connect_ex = socket.socket.connect_ex
+        real_getaddrinfo = socket.getaddrinfo
+        real_socketpair = socket.socketpair
         me = self
 
+        def allowed(address):
+            if local_test_endpoint(address):
+                return True
+            # socketpair's Windows fallback connects to its own 127.0.0.1
+            # listener. That port is not the test server.
+            return me._self_pipe > 0 and _loopback(address)
+
         def connect(sock, address):
-            if sock.family in (socket.AF_INET, socket.AF_INET6):
+            if sock.family in (socket.AF_INET, socket.AF_INET6) and not allowed(address):
                 me.calls.append(("connect", address))
                 raise AssertionError(f"network call to {address}")
             return real_connect(sock, address)
 
         def connect_ex(sock, address):
-            if sock.family in (socket.AF_INET, socket.AF_INET6):
+            if sock.family in (socket.AF_INET, socket.AF_INET6) and not allowed(address):
                 me.calls.append(("connect_ex", address))
                 raise AssertionError(f"network call to {address}")
             return real_connect_ex(sock, address)
 
         def getaddrinfo(*args, **kwargs):
+            if args[:2] and local_test_endpoint(tuple(args[:2])):
+                return real_getaddrinfo(*args, **kwargs)
             me.calls.append(("getaddrinfo", args[:2]))
             raise AssertionError("DNS lookup")
+
+        def socketpair(*args, **kwargs):
+            me._self_pipe += 1
+            try:
+                return real_socketpair(*args, **kwargs)
+            finally:
+                me._self_pipe -= 1
 
         def no_model(*args, **kwargs):
             me.calls.append(("model", args[:1]))
@@ -199,7 +258,33 @@ class NoNetwork:
         monkeypatch.setattr(socket.socket, "connect", connect)
         monkeypatch.setattr(socket.socket, "connect_ex", connect_ex)
         monkeypatch.setattr(socket, "getaddrinfo", getaddrinfo)
+        monkeypatch.setattr(socket, "socketpair", socketpair)
         monkeypatch.setattr("freefall.server.session.get_provider", no_model)
+        if sys.platform == "win32":
+            from asyncio import windows_events
+
+            real_iocp_connect = windows_events.IocpProactor.connect
+
+            def iocp_connect(proactor, conn, address):
+                family = getattr(conn, "family", None)
+                if family in (socket.AF_INET, socket.AF_INET6) and not local_test_endpoint(address):
+                    me.calls.append(("connect", address))
+                    raise AssertionError(f"network call to {address}")
+                return real_iocp_connect(proactor, conn, address)
+
+            monkeypatch.setattr(windows_events.IocpProactor, "connect", iocp_connect)
+
+
+def test_no_network_rejects_a_loopback_connect_that_is_not_the_test_server(monkeypatch):
+    """Port 1 is loopback, but it is not the in-process session server."""
+    net = NoNetwork(monkeypatch)
+
+    async def run():
+        with pytest.raises(AssertionError, match="network call"):
+            await asyncio.open_connection("127.0.0.1", 1)
+
+    asyncio.run(run())
+    assert net.calls
 
 
 @asynccontextmanager
@@ -208,9 +293,8 @@ async def client(mode="dry-run", **cfg):
     # not need either.
     config = Config(**{"provider": "openai:gpt-6-luna", "decider": "openai:gpt-6-luna", "stt": "fake:search", **cfg})
     hub = Hub(config)
-    with TemporaryDirectory(dir="/tmp") as tmp:
-        path = tmp + "/ws"
-        async with unix_serve(hub.websocket, path), unix_connect(path, uri="ws://localhost/v1/session") as ws:
+    with socket_dir() as tmp:
+        async with ws_connection(hub.websocket, tmp + "/ws", uri="ws://localhost/v1/session") as ws:
             await send(
                 ws, "session.create", mode=mode, modes=["dry-run", "background", "drive"], drive_consent=True,
                 displays=[dict(id=7, width_pt=64, height_pt=48, scale=2, origin=[100, 50])],
@@ -276,6 +360,13 @@ def test_instant_runs_through_gate_and_mode(monkeypatch):
             done = await until(ws, "task.updated", state="done")
             assert done["title"] == "next tab"
             await asyncio.wait_for(s.job, 1)
+
+            # A system shortcut is refused by the mode, which is not a safety-rule block.
+            await send(ws, "input.text.append", text="press cmd+space")
+            err = await until(ws, "error", code="instant")
+            assert "Background mode does not run system shortcuts" in err["message"], err
+            await asyncio.wait_for(s.job, 1)
+            assert not any("cmd+space" in line for _, _, line in s.acted)
 
             # The gate's rules apply: dangerous text is denied, nothing is sent.
             await send(ws, "input.text.append", text='type "sudo rm -rf ~"')

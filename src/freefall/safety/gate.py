@@ -85,7 +85,15 @@ SAFE_COMBOS = [
 ]
 WINDOWS_SAFE_COMBOS = [
     {"control", key} for key in ("l", "t", "f", "c", "a", "z", "r", "tab", "=", "+", "-")
-] + [{"shift", "tab"}, {"option", "tab"}, {"control", "shift", "tab"}, {"control", "shift", "t"}]
+] + [
+    {"shift", "tab"},
+    {"option", "tab"},
+    # Alt+F4 closes the window in front. Quitting an app is not a file delete.
+    {"option", "f4"},
+    {"rightoption", "f4"},
+    {"control", "shift", "tab"},
+    {"control", "shift", "t"},
+]
 CHECK_VERBS = {"click", "double", "drag", "type", "press", "el_press", "el_type", "open"}
 # Element commands are gated like the pixel commands they replace: `press #N`
 # like a click (always risk-checked, with the element's role and name in the
@@ -195,7 +203,16 @@ class SafetyGate:
             # every element step ask. A pixel click, `press return` or plain
             # typing says nothing about its target: then the task decides,
             # so a click that may hit Send or Pay in a send/pay task asks.
-            answers = await self.fallback.decide([question], text=action if what else text)
+            fallback_text = action if what else text
+            keys = set(cmd.args.get("keys") or [])
+            if cmd.verb == "press" and keys and keys <= {"delete", "forwarddelete"}:
+                # `press delete` is Backspace or the Delete key. The heuristic
+                # matches that word and would ask on every character edit.
+                # File-delete shortcuts never get here (rule_check). The task
+                # text is kept, so a delete/send task still asks.
+                editing = "Proposed action: press a character-editing key"
+                fallback_text = editing if what else f"{editing}\n{context}".strip()
+            answers = await self.fallback.decide([question], text=fallback_text)
             backend = backend or "local"
         ms = (time.perf_counter() - t0) * 1000
         return normalized_score(answers[0], self.levels), ms, backend

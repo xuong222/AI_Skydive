@@ -59,7 +59,8 @@ impl Picture {
 }
 
 /// A frame being built: BGR, three bytes a pixel, rows packed. It starts
-/// black, and only [`Canvas::draw`] puts pixels into it.
+/// black, and only [`Canvas::draw`] and [`Canvas::draw_scaled`] put pixels
+/// into it.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Canvas {
     pub width: u32,
@@ -109,6 +110,121 @@ impl Canvas {
         }
         true
     }
+
+    /// Draw `pic` over this canvas. `pic` is premultiplied BGRA, the order
+    /// Windows.Graphics.Capture uses. An opaque pixel replaces what is there.
+    /// A transparent pixel stays as it was, so a layered window does not paint
+    /// black over the window behind it. Returns whether any pixel was covered.
+    pub fn draw_over(&mut self, region: Rect, rect: Rect, pic: &Picture) -> bool {
+        if (region[2], region[3]) != (self.width as i32, self.height as i32) {
+            return false;
+        }
+        let Some(part) = intersect(rect, region) else { return false };
+        let (sx, sy) = ((part[0] - rect[0]) as usize, (part[1] - rect[1]) as usize);
+        let cols = (part[2] as usize).min((pic.width as usize).saturating_sub(sx));
+        let rows = (part[3] as usize).min((pic.height as usize).saturating_sub(sy));
+        if cols == 0 || rows == 0 {
+            return false;
+        }
+        let (dx, dy) = ((part[0] - region[0]) as usize, (part[1] - region[1]) as usize);
+        let mut drew = false;
+        for row in 0..rows {
+            let from = (sy + row) * pic.stride + sx * 4;
+            let Some(src) = pic.bgra.get(from..from + cols * 4) else { return drew };
+            let to = ((dy + row) * self.width as usize + dx) * 3;
+            for (out, px) in self.bgr[to..to + cols * 3].chunks_exact_mut(3).zip(src.chunks_exact(4)) {
+                let a = u16::from(px[3]);
+                if a == 0 {
+                    continue;
+                }
+                if a == 255 {
+                    out.copy_from_slice(&px[..3]);
+                } else {
+                    let inv = 255 - a;
+                    for c in 0..3 {
+                        out[c] = (u16::from(px[c]) + (u16::from(out[c]) * inv + 127) / 255) as u8;
+                    }
+                }
+                drew = true;
+            }
+        }
+        drew
+    }
+
+    /// Draw the window at `rect` into this canvas. The canvas is `region`
+    /// already fitted so its long edge is at most [`MAX_EDGE`], and screen
+    /// coordinates map into canvas pixels at one scale, output size / region
+    /// size, on each axis (the fitted scale, apart from a pixel of rounding).
+    ///
+    /// Area mapping, the same spans and rounding as `shrink`: a canvas pixel
+    /// averages the window's pixels that fall under it. Pixels outside the
+    /// window are not sampled, so the black around a window is not mixed into
+    /// its colour, nothing is painted outside the window or the canvas, and a
+    /// pixel the window misses stays as it was. A picture smaller than its
+    /// window is not stretched. When the region already fits, the scale is 1
+    /// and the pixels match [`Canvas::draw`].
+    pub fn draw_scaled(&mut self, region: Rect, rect: Rect, pic: &Picture) -> bool {
+        let (rw, rh) = (region[2], region[3]);
+        if rw <= 0 || rh <= 0 || self.width == 0 || self.height == 0 {
+            return false;
+        }
+        // A fitted frame is never larger than the region it shows.
+        if self.width > rw as u32 || self.height > rh as u32 {
+            return false;
+        }
+        if (self.width, self.height) == (rw as u32, rh as u32) {
+            return self.draw(region, rect, pic);
+        }
+        let Some(part) = intersect(rect, region) else { return false };
+        let (sx0, sy0) = ((part[0] - rect[0]) as usize, (part[1] - rect[1]) as usize);
+        let cols = (part[2] as usize).min((pic.width as usize).saturating_sub(sx0));
+        let rows = (part[3] as usize).min((pic.height as usize).saturating_sub(sy0));
+        if cols == 0 || rows == 0 {
+            return false;
+        }
+        // The visible window, in region-local pixels.
+        let (lx, ly) = ((part[0] - region[0]) as usize, (part[1] - region[1]) as usize);
+        let x_spans = spans(rw as u32, self.width);
+        let y_spans = spans(rh as u32, self.height);
+        let mut drew = false;
+        for (oy, &(y1, y2)) in y_spans.iter().enumerate() {
+            let src_y = y1.max(ly)..y2.min(ly + rows);
+            if src_y.is_empty() {
+                continue;
+            }
+            for (ox, &(x1, x2)) in x_spans.iter().enumerate() {
+                let src_x = x1.max(lx)..x2.min(lx + cols);
+                if src_x.is_empty() {
+                    continue;
+                }
+                let mut sum = [0u64; 3];
+                let mut n = 0u64;
+                let x0 = sx0 + (src_x.start - lx);
+                for y in src_y.start..src_y.end {
+                    let from = (sy0 + (y - ly)) * pic.stride + x0 * 4;
+                    let Some(src) = pic.bgra.get(from..from + (src_x.end - src_x.start) * 4) else { continue };
+                    for px in src.chunks_exact(4) {
+                        sum[0] += u64::from(px[0]);
+                        sum[1] += u64::from(px[1]);
+                        sum[2] += u64::from(px[2]);
+                        n += 1;
+                    }
+                }
+                if n == 0 {
+                    continue;
+                }
+                let half = n / 2;
+                let at = (oy * self.width as usize + ox) * 3;
+                self.bgr[at..at + 3].copy_from_slice(&[
+                    ((sum[0] + half) / n) as u8,
+                    ((sum[1] + half) / n) as u8,
+                    ((sum[2] + half) / n) as u8,
+                ]);
+                drew = true;
+            }
+        }
+        drew
+    }
 }
 
 /// A size with the longer edge at most `max_edge`, aspect kept, never enlarged.
@@ -130,20 +246,23 @@ pub fn downscale(c: Canvas, max_edge: u32) -> Canvas {
     shrink(&c.bgr, c.width as usize * 3, 3, [c.width, c.height], [w, h])
 }
 
+/// The source columns (or rows) under each output column (or row). Output `i`
+/// covers `[i * from / to, (i + 1) * from / to)`, at least one pixel, never
+/// past `from`. [`shrink`] and [`Canvas::draw_scaled`] sample on this grid.
+fn spans(from: u32, to: u32) -> Vec<(usize, usize)> {
+    (0..to)
+        .map(|i| {
+            let a = (u64::from(i) * u64::from(from) / u64::from(to)) as usize;
+            let b = (u64::from(i + 1) * u64::from(from) / u64::from(to)) as usize;
+            (a, b.max(a + 1).min(from as usize))
+        })
+        .collect()
+}
+
 /// Resample `from` pixels (`bpp` bytes each, blue, green, red first, rows
 /// `stride` bytes apart) to `to` pixels of BGR. Each output pixel is the
 /// average of the source pixels under it, so small text stays legible.
 fn shrink(data: &[u8], stride: usize, bpp: usize, from: [u32; 2], to: [u32; 2]) -> Canvas {
-    // The source columns and rows under each output column and row.
-    let spans = |from: u32, to: u32| -> Vec<(usize, usize)> {
-        (0..to)
-            .map(|i| {
-                let a = (u64::from(i) * u64::from(from) / u64::from(to)) as usize;
-                let b = (u64::from(i + 1) * u64::from(from) / u64::from(to)) as usize;
-                (a, b.max(a + 1).min(from as usize))
-            })
-            .collect()
-    };
     let (xs, ys) = (spans(from[0], to[0]), spans(from[1], to[1]));
     let width = to[0] as usize;
     let mut out = Canvas::black(to[0], to[1]);
@@ -255,6 +374,7 @@ pub fn display_of(rect: Rect, displays: &[(u32, Monitor)]) -> Option<u32> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use freefall_client_core::backend::FrameDiff;
     use freefall_client_core::privacy::{CaptureScope, WindowInfo, plan_capture};
 
     const BLACK: [u8; 3] = [0, 0, 0];
@@ -319,6 +439,23 @@ mod tests {
     }
 
     #[test]
+    fn a_transparent_pixel_leaves_the_pixel_behind_it() {
+        let region = [0, 0, 4, 2];
+        let mut back = Canvas::black(4, 2);
+        assert!(back.draw(region, [0, 0, 4, 2], &solid(4, 2, WHITE)));
+        // Premultiplied: opaque red, fully clear, and a half-covered red over white.
+        let mut pic = solid(4, 1, [0, 0, 255]);
+        pic.bgra[4..8].copy_from_slice(&[0, 0, 0, 0]);
+        pic.bgra[8..12].copy_from_slice(&[0, 0, 128, 128]);
+        assert!(back.draw_over(region, [0, 0, 4, 1], &pic));
+        assert_eq!(back.pixel(0, 0), [0, 0, 255], "opaque replaces");
+        assert_eq!(back.pixel(1, 0), WHITE, "alpha 0 does not paint black");
+        assert_eq!(back.pixel(2, 0), [127, 127, 255], "premultiplied red over white");
+        assert_eq!(back.pixel(0, 1), WHITE, "the row below is untouched");
+        assert!(!Canvas::black(2, 2).draw_over(region, [0, 0, 4, 1], &pic));
+    }
+
+    #[test]
     fn frames_are_shrunk_to_the_long_edge_and_never_enlarged() {
         assert_eq!(fit(2560, 1440, 1280), (1280, 720));
         assert_eq!(fit(1080, 1920, 1280), (720, 1280));
@@ -340,6 +477,112 @@ mod tests {
             px.fill(if (i % 4 + i / 4) % 2 == 0 { 255 } else { 0 });
         }
         assert_eq!(downscale(board, 2).pixel(1, 1), [128, 128, 128]);
+    }
+
+    #[test]
+    fn a_fitted_canvas_keeps_each_window_inside_the_long_edge() {
+        // Area mapping: one blue pixel and three black ones under a single canvas pixel.
+        // The average rounds half up, the same way shrink does.
+        let pic = Picture {
+            width: 2,
+            height: 2,
+            stride: 8,
+            bgra: vec![255, 0, 0, 255, 0, 0, 0, 255, 0, 0, 0, 255, 0, 0, 0, 255],
+        };
+        let mut tiny = Canvas::black(2, 1);
+        assert!(tiny.draw_scaled([0, 0, 4, 2], [0, 0, 2, 2], &pic));
+        assert_eq!((tiny.pixel(0, 0), tiny.pixel(1, 0)), ([64, 0, 0], BLACK));
+
+        // A display larger than MAX_EDGE. The frame is the fitted size, and a window
+        // that sat inside the region still lands inside that canvas.
+        let region = [-1920, -100, 2560, 1440];
+        let (width, height) = fit(region[2] as u32, region[3] as u32, MAX_EDGE);
+        assert!(region[2] as u32 > MAX_EDGE);
+        assert_eq!((width, height), (1280, 720));
+        assert!(width.max(height) <= MAX_EDGE);
+        let window = [-1820, 100, 400, 300]; // region-local (100, 200)
+        let mut window_pic = solid(400, 300, WHITE);
+        window_pic.bgra[..3].copy_from_slice(&YELLOW);
+        let mut canvas = Canvas::black(width, height);
+        assert!(canvas.draw_scaled(region, window, &window_pic));
+        assert_eq!(canvas.bgr.len(), width as usize * height as usize * 3);
+        assert!(canvas.width.max(canvas.height) <= MAX_EDGE);
+        // Half scale: local (100, 200) is canvas (50, 100). That pixel averages the
+        // yellow corner with the three white pixels beside it; the window's far corner is white.
+        assert_eq!((canvas.pixel(50, 100), canvas.pixel(51, 100), canvas.pixel(249, 249)), ([191, 255, 255], WHITE, WHITE));
+        assert_eq!(canvas.pixel(0, 0), BLACK, "outside every window");
+        assert_eq!(canvas.pixel(49, 100), BLACK, "left of the window");
+        assert_eq!(canvas.pixel(250, 249), BLACK, "right of the window");
+        assert_eq!(canvas.pixel(50, 99), BLACK, "above the window");
+        assert_eq!(canvas.pixel(249, 250), BLACK, "below the window");
+
+        // Off a pixel boundary the window still stays inside, and the black beside it is not mixed in.
+        let mut edge = Canvas::black(width, height);
+        assert!(edge.draw_scaled(region, [-1821, -100, 40, 40], &solid(40, 40, WHITE)));
+        assert_eq!(
+            (edge.pixel(48, 0), edge.pixel(49, 0), edge.pixel(69, 0), edge.pixel(70, 0)),
+            (BLACK, WHITE, WHITE, BLACK)
+        );
+        assert_eq!((edge.pixel(49, 19), edge.pixel(49, 20)), (WHITE, BLACK));
+
+        // A picture larger than its window does not paint outside the window.
+        let mut wide = Canvas::black(width, height);
+        assert!(wide.draw_scaled(region, [-1920, -100, 100, 100], &solid(300, 300, WHITE)));
+        assert_eq!(
+            (wide.pixel(0, 0), wide.pixel(49, 49), wide.pixel(50, 0), wide.pixel(0, 50)),
+            (WHITE, WHITE, BLACK, BLACK)
+        );
+
+        // A smaller picture is not stretched.
+        let mut narrow = Canvas::black(width, height);
+        assert!(narrow.draw_scaled(region, [-1920, -100, 200, 200], &solid(50, 50, WHITE)));
+        assert_eq!((narrow.pixel(0, 0), narrow.pixel(24, 24), narrow.pixel(25, 0)), (WHITE, WHITE, BLACK));
+
+        // A window hanging off the region is clipped, and its picture is read
+        // from the visible corner: the yellow outside the region never appears.
+        let mut hung = solid(100, 80, YELLOW);
+        for y in 20..80 {
+            for x in 40..100 {
+                let i = y * hung.stride + x * 4;
+                hung.bgra[i..i + 3].copy_from_slice(&WHITE);
+            }
+        }
+        let mut clipped_off = Canvas::black(width, height);
+        assert!(clipped_off.draw_scaled(region, [-1960, -120, 100, 80], &hung));
+        assert_eq!((clipped_off.pixel(0, 0), clipped_off.pixel(29, 29), clipped_off.pixel(30, 0)), (WHITE, WHITE, BLACK));
+
+        // The front window covers the one behind where they share a canvas pixel.
+        let mut stacked = Canvas::black(width, height);
+        assert!(stacked.draw_scaled(region, [-1920, -100, 400, 400], &solid(400, 400, WHITE)));
+        assert!(stacked.draw_scaled(region, [-1820, 0, 200, 200], &solid(200, 200, YELLOW)));
+        assert_eq!((stacked.pixel(50, 50), stacked.pixel(149, 149), stacked.pixel(150, 50), stacked.pixel(0, 0)), (YELLOW, YELLOW, WHITE, WHITE));
+
+        // Rows the buffer does not have are not read.
+        let mut short = window_pic.clone();
+        short.bgra.truncate(short.stride * 2);
+        let mut partial = Canvas::black(width, height);
+        assert!(partial.draw_scaled(region, window, &short));
+        assert_eq!((partial.pixel(50, 100), partial.pixel(50, 101)), ([191, 255, 255], BLACK));
+
+        let mut missed = Canvas::black(width, height);
+        assert!(!missed.draw_scaled(region, [8000, 8000, 20, 20], &solid(20, 20, WHITE)));
+        assert!(missed.bgr.iter().all(|&b| b == 0));
+
+        // The region already fits: scale is 1, and the pixels are draw's, including a clipped corner.
+        let fitted = [50, 50, 400, 300];
+        let clipped = [-10, 20, 120, 80];
+        let mut clip_pic = solid(120, 80, WHITE);
+        clip_pic.bgra[..3].copy_from_slice(&YELLOW);
+        let mut plain = Canvas::black(400, 300);
+        let mut scaled = Canvas::black(400, 300);
+        assert!(plain.draw(fitted, clipped, &clip_pic));
+        assert!(scaled.draw_scaled(fitted, clipped, &clip_pic));
+        assert_eq!(scaled, plain);
+
+        // A canvas larger than its region would enlarge. A fitted frame never does.
+        let mut bigger = Canvas::black(800, 600);
+        assert!(!bigger.draw_scaled([0, 0, 400, 300], [10, 10, 20, 20], &solid(20, 20, WHITE)));
+        assert!(bigger.bgr.iter().all(|&b| b == 0));
     }
 
     #[test]
@@ -447,5 +690,21 @@ mod tests {
         assert_eq!(display_of([1700, 100, 800, 600], &displays), Some(3), "580 of its 800 columns are on the right-hand display");
         assert_eq!(display_of([-500, 100, 800, 600], &displays), Some(2));
         assert_eq!(display_of([9000, 100, 800, 600], &displays), None);
+    }
+
+    #[test]
+    fn canvas_bgr_is_the_dirty_rectangle() {
+        let mut diff = FrameDiff::default();
+        let first = Canvas::black(8, 6);
+        assert_eq!(diff.observe(first.bgr.clone(), first.width, first.height), vec![0, 0, 8, 6]);
+        assert_eq!(diff.observe(first.bgr.clone(), first.width, first.height), Vec::<i64>::new());
+        let mut next = first.clone();
+        let w = next.width;
+        let at = |x: u32, y: u32| ((y * w + x) * 3) as usize;
+        next.bgr[at(2, 1)] = 200;
+        next.bgr[at(3, 4)] = 200;
+        let h = next.height;
+        // (2, 1) and (3, 4): x 2..=3, y 1..=4. Not the whole 8 by 6 canvas.
+        assert_eq!(diff.observe(next.bgr, w, h), vec![2, 1, 2, 4]);
     }
 }

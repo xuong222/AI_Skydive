@@ -1,11 +1,12 @@
 #!/usr/bin/env swift
-// Generate Freefall's macOS AppIcon.icns from the brand Drop geometry.
-// Usage: swift app/scripts/make_icon.swift [output.icns]
+// Generate Freefall's macOS icon from the brand Drop geometry.
+// Usage, from the repo root: swift app/scripts/make_icon.swift [output.icns]
+// The default file is freefall.icns. bundle.sh copies it into Freefall.app as AppIcon.icns.
 import AppKit
 import CoreGraphics
 import Foundation
 
-let outPath = CommandLine.arguments.count > 1 ? CommandLine.arguments[1] : "app/Resources/AppIcon.icns"
+let outPath = CommandLine.arguments.count > 1 ? CommandLine.arguments[1] : "freefall.icns"
 
 func color(_ hex: UInt32, alpha: CGFloat = 1.0) -> CGColor {
     CGColor(
@@ -141,7 +142,7 @@ func drawIcon(size px: Int) -> NSBitmapImageRep {
         options: []
     )
 
-    // Signature tilted specular highlight pill (matching assets/freefall-logo-light.png).
+    // Signature tilted specular highlight pill (matching freefall-logo-light.png).
     ctx.saveGState()
     let specCenter = pt(13.6, 13.8)
     ctx.translateBy(x: specCenter.x, y: specCenter.y)

@@ -45,12 +45,20 @@ def build_ws_url(base_url: str = DEFAULT_BASE_URL) -> str:
     return f"{scheme}://{host}/ws/google.ai.generativelanguage.{version}.GenerativeService.BidiGenerateContent"
 
 
-def _decode_ws_message(raw: str | bytes | bytearray) -> dict[str, Any]:
-    if isinstance(raw, (bytes, bytearray)):
-        raw = raw.decode("utf-8")
-    data = json.loads(raw)
+def _decode_ws_message(raw: str | bytes | bytearray) -> dict[str, Any] | None:
+    """One server object, or None when the frame is not a JSON object.
+
+    A single bad frame must not end the live session. Callers skip None and
+    keep reading. A closed socket is still reported by the recv loop.
+    """
+    try:
+        if isinstance(raw, (bytes, bytearray)):
+            raw = raw.decode("utf-8")
+        data = json.loads(raw)
+    except (UnicodeError, ValueError, TypeError):
+        return None
     if not isinstance(data, dict):
-        raise ProviderError("Gemini Live sent a non-object WebSocket payload")
+        return None
     return data
 
 
@@ -272,6 +280,10 @@ class GeminiLiveSession:
             remaining = max(0.1, deadline - self._clock())
             raw = await asyncio.wait_for(self._ws.recv(), timeout=remaining)
             msg = _decode_ws_message(raw)
+            if msg is None:
+                if self._clock() >= deadline:
+                    raise ProviderError("Gemini Live setup did not complete")
+                continue
             self._handle_control_fields(msg)
             if "error" in msg:
                 status = msg["error"].get("status") or msg["error"].get("code") or "unknown"
@@ -341,6 +353,8 @@ class GeminiLiveSession:
                     continue
                 raise ProviderError(f"Gemini Live WebSocket closed (code={exc.code})") from exc
             msg = _decode_ws_message(raw)
+            if msg is None:
+                continue
             self._handle_control_fields(msg)
             return msg
 
@@ -480,6 +494,7 @@ class GeminiLiveSession:
         server rotates the WebSocket (`goAway` or connection drop).
         """
         self._cancel_event.clear()
+        bad_frames = 0
         while True:
             if self._cancel_event.is_set():
                 return
@@ -509,6 +524,14 @@ class GeminiLiveSession:
                 raise ProviderError(f"Gemini Live WebSocket closed (code={exc.code})") from exc
 
             msg = _decode_ws_message(raw)
+            if msg is None:
+                # One corrupt frame is skipped. A run of them is a broken socket,
+                # not a successful empty turn.
+                bad_frames += 1
+                if bad_frames >= 8:
+                    raise ProviderError("Gemini Live sent a message that was not JSON")
+                continue
+            bad_frames = 0
             self._handle_control_fields(msg)
 
             if "error" in msg:

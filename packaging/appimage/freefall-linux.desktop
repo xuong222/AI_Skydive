@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=Freefall
+Comment=Freefall client for Linux
+Exec=freefall-linux
+Icon=freefall-linux
+Terminal=true
+Categories=Utility;
+X-AppImage-Version=0.1.0

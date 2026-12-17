@@ -9,6 +9,7 @@ resumption (past the 10-minute socket cap and the 120 s idle close).
 from __future__ import annotations
 
 import base64
+import json
 from typing import Any, AsyncIterator, Sequence
 
 from ..providers.gemini_live import (
@@ -117,6 +118,53 @@ class GeminiLiveBackend:
     async def send_tool_result(self, call_id: str, name: str, result: dict) -> None:
         await self.session.send_tool_response([{"id": call_id, "name": name, "response": result}])
 
+    async def _message_events(self, msg: dict) -> AsyncIterator[LiveEvent]:
+        call = msg.get("toolCall")
+        if isinstance(call, dict):
+            for fc in call.get("functionCalls") or []:
+                if not isinstance(fc, dict):
+                    continue
+                args = fc.get("args") or {}
+                if isinstance(args, str):
+                    try:
+                        parsed = json.loads(args)
+                    except ValueError:
+                        parsed = None
+                    args = parsed if isinstance(parsed, dict) else {}
+                if not isinstance(args, dict):
+                    args = {}
+                yield LiveEvent(
+                    "tool_call", call_id=str(fc.get("id", "")), name=str(fc.get("name") or ""), args=args
+                )
+        va = msg.get("voiceActivity")
+        if isinstance(va, dict):
+            yield LiveEvent("activity", active=va.get("type") == "ACTIVITY_START")
+        sc = msg.get("serverContent")
+        if isinstance(sc, dict):
+            tx = sc.get("inputTranscription")
+            if isinstance(tx, dict) and tx.get("text"):
+                yield LiveEvent("transcript_in", text=tx["text"], final=bool(tx.get("finished")))
+            if sc.get("interrupted"):
+                yield LiveEvent("interrupted")
+            turn = sc.get("modelTurn")
+            if isinstance(turn, dict):
+                for part in turn.get("parts") or []:
+                    if not isinstance(part, dict) or part.get("thought"):
+                        continue
+                    inline = part.get("inlineData")
+                    if isinstance(inline, dict) and inline.get("data"):
+                        yield LiveEvent("audio_out", audio=base64.b64decode(inline["data"]))
+                    if part.get("text"):
+                        yield LiveEvent("transcript_out", text=part["text"])
+            out = sc.get("outputTranscription")
+            if isinstance(out, dict) and out.get("text"):
+                yield LiveEvent("transcript_out", text=out["text"])
+            if sc.get("turnComplete"):
+                yield LiveEvent("turn_complete")
+        meta = msg.get("usageMetadata")
+        if isinstance(meta, dict):
+            yield LiveEvent("usage", usage=usage_from(meta))
+
     async def events(self) -> AsyncIterator[LiveEvent]:
         s = self.session
         while True:
@@ -127,43 +175,15 @@ class GeminiLiveBackend:
                 yield LiveEvent("closed")
                 return
             if "error" in msg:
-                err = msg["error"]
+                err = msg["error"] if isinstance(msg["error"], dict) else {}
                 yield LiveEvent("error", text=str(err.get("status") or err.get("code") or "error"))
                 continue
-            call = msg.get("toolCall")
-            if isinstance(call, dict):
-                for fc in call.get("functionCalls") or []:
-                    yield LiveEvent(
-                        "tool_call", call_id=str(fc.get("id", "")), name=fc.get("name", ""), args=fc.get("args") or {}
-                    )
-            va = msg.get("voiceActivity")
-            if isinstance(va, dict):
-                yield LiveEvent("activity", active=va.get("type") == "ACTIVITY_START")
-            sc = msg.get("serverContent")
-            if isinstance(sc, dict):
-                tx = sc.get("inputTranscription")
-                if isinstance(tx, dict) and tx.get("text"):
-                    yield LiveEvent("transcript_in", text=tx["text"], final=bool(tx.get("finished")))
-                if sc.get("interrupted"):
-                    yield LiveEvent("interrupted")
-                turn = sc.get("modelTurn")
-                if isinstance(turn, dict):
-                    for part in turn.get("parts") or []:
-                        if not isinstance(part, dict) or part.get("thought"):
-                            continue
-                        inline = part.get("inlineData")
-                        if isinstance(inline, dict) and inline.get("data"):
-                            yield LiveEvent("audio_out", audio=base64.b64decode(inline["data"]))
-                        if part.get("text"):
-                            yield LiveEvent("transcript_out", text=part["text"])
-                out = sc.get("outputTranscription")
-                if isinstance(out, dict) and out.get("text"):
-                    yield LiveEvent("transcript_out", text=out["text"])
-                if sc.get("turnComplete"):
-                    yield LiveEvent("turn_complete")
-            meta = msg.get("usageMetadata")
-            if isinstance(meta, dict):
-                yield LiveEvent("usage", usage=usage_from(meta))
+            try:
+                async for ev in self._message_events(msg):
+                    yield ev
+            except (ValueError, TypeError, UnicodeError):
+                # Bad audio or a non-numeric usage field must not end the session.
+                yield LiveEvent("error", text="ignored a live event that could not be read")
 
     async def close(self) -> None:
         if self.session is not None:

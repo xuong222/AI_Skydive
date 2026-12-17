@@ -1,0 +1,5 @@
+#!/bin/sh
+# Exec the staged freefall-linux and pass every argument through.
+set -eu
+HERE=$(dirname "$(readlink -f "$0")")
+exec "$HERE/usr/bin/freefall-linux" "$@"

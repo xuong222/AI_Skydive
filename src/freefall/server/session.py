@@ -12,7 +12,9 @@ from io import BytesIO
 from PIL import Image
 
 from .. import instant
-from ..audio.stt import make_stt
+from ..audio import load_stt
+from ..audio.stt import user_stt_error
+from ..redact import redact
 from ..brain import BrainConfig
 from ..commands import PIXELS
 from ..capture.ring import FrameRing
@@ -38,6 +40,25 @@ class NoModel:
 
     def stream(self, *args, **kwargs):
         raise RuntimeError("instant commands never call a model")
+
+
+def server_log(msg: str) -> None:
+    """Keep the planner's step-by-step chatter out of the brain log.
+
+    A model call names the provider (`turn 1: ... -> deepseek:deepseek-flash`).
+    A provider failure names the HTTP status. A denial names the command and
+    the reason. Those are the lines that explain a task.
+    """
+    head = msg.lstrip()
+    if (
+        msg.startswith("turn ")
+        or msg.startswith("cmd ")
+        or msg.startswith("provider error")
+        or head.startswith("DENIED ")
+        or head.startswith("REFUSED ")
+        or head.startswith("rejected:")
+    ):
+        print(msg, flush=True)
 
 
 def _point(value):
@@ -262,11 +283,18 @@ class Session:
 
     async def listen(self, pcm):
         try:
-            text = await make_stt(self.cfg.stt, self.cfg).transcribe(pcm, 24000)
+            text = await load_stt(self.cfg).transcribe(pcm, 24000)
+        except Exception as exc:
+            # Banner text: the speech service and the reason. No traceback, no key.
+            message = user_stt_error(exc)
+            self.last_error = message  # local only, for logs and benches
+            await self.emit("error", code="audio", message=message)
+            return
+        try:
             if text.strip() and not self.guard_tripped():
                 await self.start(text)
         except Exception as exc:
-            self.last_error = f"{type(exc).__name__}: {exc}"[:300]  # local only, for logs and benches
+            self.last_error = redact(f"{type(exc).__name__}: {exc}")[:300]
             await self.emit(
                 "error", code="audio", message="Cannot transcribe or start task"
             )
@@ -415,7 +443,7 @@ class Session:
             clock=self.clock,
             tasks=self.tasks,
             gate=WireGate(self, decision),
-            printer=lambda _: None,
+            printer=server_log,
             pointer=None if guide else self.pointer(),  # the pointer lane clicks: never in Guide
             elements=self.elements if self.target_app and not self.local else None,
             telemetry=self.telemetry,
@@ -472,6 +500,7 @@ class Session:
             self.telemetry.event("task_start", task_id=t.id, mode=self.mode)
         self.stopped.discard(t.id)
         self.current = t.id
+        self._log_task(t, "start")
         self.job = asyncio.create_task(self.plan(b, t))
         return self.describe(t)
 
@@ -510,10 +539,16 @@ class Session:
         except Exception:
             self.stopped.add(t.id)
             await self.emit("error", code="task", message="Task failed")
+        self._log_task(t, "end", self.tasks.notes(t.id))
         self.tasks.done(t.id)
         self.current = None
         await self.publish_tasks()
         await self.label("Listening")
+
+    def _log_task(self, t, phase, notes=()):
+        """One line in the brain log. The title is the typed or spoken request."""
+        extra = " ".join(str(n) for n in notes if n)[:240]
+        print(f"task {t.id} {phase} mode={self.mode} {t.title[:160]!r} {extra}", flush=True)
 
     # ------------------------------------------------------- instant commands
     INSTANT_ERRORS = {
@@ -522,6 +557,7 @@ class Session:
         "stale_target": "the screen changed; try again",
         "mode_unavailable": "that mode is not available",
         "guide_mode": "Guide mode never acts; switch to Background or Drive to run it",
+        "background_mode": "Background mode does not run system shortcuts; they stay inside the app in front",
     }
 
     def start_instant(self, text, intent, mode=None, decider=None):
@@ -532,14 +568,21 @@ class Session:
             self.telemetry.event("task_start", task_id=t.id, mode=self.mode, instant=intent.kind)
         self.stopped.discard(t.id)
         self.current = t.id
+        self._log_task(t, "start", (f"instant:{intent.kind}",))
         self.job = asyncio.create_task(self.run_instant(t, intent, decider))
         return self.describe(t)
 
     def pointer_px(self, frame):
-        """The pointer sent with this request (push to talk), in `frame`
-        pixels, or None: typed text carries none, so its scrolls land at the
-        frame centre and a typed "click" asks the user to point and say it."""
+        """Where this instant command's pointer sits in `frame` pixels, or None.
+
+        A legal pointer on the request is used as sent. Otherwise the latest
+        client.state pointer, the {x, y} `_point` accepts. With neither,
+        scrolls land at the frame centre and a spoken or typed click asks the
+        user to point.
+        """
         p = self.request_pointer
+        if p is None:
+            p = _point(self.state.get("pointer"))
         return instant.pointer_in_frame(p["x"], p["y"], frame, self.displays) if p else None
 
     async def run_instant(self, t, intent, decider=None):
@@ -559,8 +602,19 @@ class Session:
             self.tasks.note("instant: " + "; ".join(b.confirmed), t.id)
             if failed or len(b.timings) < len(lines):
                 self.stopped.add(t.id)
-                why = failed[0].extra.get("error") if failed and failed[0].extra.get("error") else (
-                    "guide_mode" if failed and b.cfg.guide else "blocked by the safety gate" if failed else "stopped")
+                # A safety denial and a background refusal both set verdict to
+                # deny. Only the refusal says "background mode"; a denied
+                # type or press still names the safety rule.
+                if any("refused: background mode" in item for item in b.confirmed):
+                    why = "background_mode"
+                elif failed and failed[0].extra.get("error"):
+                    why = failed[0].extra.get("error")
+                elif failed and b.cfg.guide:
+                    why = "guide_mode"
+                elif failed:
+                    why = "blocked by the safety gate"
+                else:
+                    why = "stopped"
                 why = self.INSTANT_ERRORS.get(why.split(":")[0], why)
                 await self.emit("error", code="instant", message=f"“{t.title[:80]}” did not run: {why}"[:300])
         except instant.InstantError as exc:
@@ -572,9 +626,11 @@ class Session:
             self.stopped.add(t.id)
             self.tasks.note(message, t.id)
             await self.emit("error", code="timeout", message=message)
-        except Exception:
+        except Exception as exc:
             self.stopped.add(t.id)
+            self.tasks.note(redact(f"{type(exc).__name__}: {exc}")[:200], t.id)
             await self.emit("error", code="task", message="Task failed")
+        self._log_task(t, "end", self.tasks.notes(t.id))
         self.tasks.done(t.id)
         self.current = None
         await self.publish_tasks()
@@ -587,7 +643,18 @@ class Session:
         if self.live is not None or self.guard_tripped():
             return
         cfg = self.cfg
-        backend = make_backend(provider or cfg.live_provider, cfg, silence_ms=cfg.live_silence_ms)
+        # A missing Live key used to escape the socket handler (ProviderError is
+        # not a ValueError), which dropped the whole brain connection.
+        try:
+            backend = make_backend(provider or cfg.live_provider, cfg, silence_ms=cfg.live_silence_ms)
+        except Exception as exc:
+            await self.emit(
+                "live.state",
+                on=False,
+                provider=str(provider or cfg.live_provider or ""),
+                error=str(exc)[:200],
+            )
+            return
         grounder = None
         if cfg.grounder:
             try:

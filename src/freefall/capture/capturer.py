@@ -45,9 +45,12 @@ class Capturer:
         self.last_error: str | None = None
 
     def capture_once(self) -> Frame | None:
-        t = self.clock.now()
         t0 = time.monotonic()
         img: Image.Image = self.backend.grab(self.display, self.max_edge)
+        # Pixels are in hand only after grab returns. Stamping the start time
+        # makes a grab that overlaps an action look older than that action, so
+        # the brain's wait for a later frame never sees this reaction.
+        t = self.clock.now()
         t1 = time.monotonic()
         self.stats["grabs"] += 1
         self.stats["grab_ms"] = round((t1 - t0) * 1000, 1)

@@ -24,6 +24,11 @@ Try a client against a local brain, with the fakes:
 cargo run --manifest-path clients/Cargo.toml -p freefall-linux -- --fake --text "show me a dry run"
 ```
 
+Drive mode moves the pointer and types, so the headless client refuses it
+until `--yes-drive`. Esc twice and taking the pointer or keyboard stop it.
+`freefall-windows app` is the window: disclosure, tray, confirmation bar,
+companion mark and spoken replies.
+
 On Windows, see what the built backends (process identity, window list, UI
 Automation) read on your machine. They print here only and act on nothing:
 
