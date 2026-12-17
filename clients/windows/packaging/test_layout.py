@@ -679,6 +679,22 @@ class MsiTests(unittest.TestCase):
             self.assertTrue(any(item == "brain" or item.endswith("|brain") for item in dirs), dirs)
             env = msi.msi_rows(output, "SELECT Name, Value, Component_ FROM Environment")
             self.assertEqual(env, [("Path", "[Freefall];[~]", "Client")])
+            shortcuts = sorted(
+                msi.msi_rows(
+                    output,
+                    "SELECT Shortcut, Directory_, Name, Target, Icon_, WkDir FROM Shortcut",
+                )
+            )
+            icon = "FreefallIcon" if (ROOT / "freefall.ico").is_file() else None
+            link = "FREEFA~1.LNK|Freefall.lnk"
+            target = "[#freefall-windows.exe]"
+            self.assertEqual(
+                shortcuts,
+                [
+                    ("Desktop", "DesktopFolder", link, target, icon, "Freefall"),
+                    ("StartMenu", "ProgramMenuFolder", link, target, icon, "Freefall"),
+                ],
+            )
 
 
 class RealBrainTests(unittest.TestCase):

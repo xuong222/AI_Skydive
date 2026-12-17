@@ -15,6 +15,10 @@
 <p align="center"><b>The #1 open-source alternative to OpenAI Skydive. Talk, it clicks.</b></p>
 
 <p align="center">
+  <a href="https://github.com/xuong222/AI_Skydive/releases/latest/download/Freefall.msi"><b>Download Freefall for Windows</b></a>
+</p>
+
+<p align="center">
   <img src="assets/freefall-hook-talk-small.gif" alt="Freefall in motion: you say what you want, and the Freefall companion flies to the right spot on screen and does it." width="420">
 </p>
 
@@ -31,6 +35,8 @@ open app/build/Freefall.app
 ```
 
 The app starts its own brain. Onboarding asks for three permissions, lets you pick a model and paste its key (saved in your login Keychain), tells you plainly what it will send and to whom (see [What leaves your computer](#what-leaves-your-computer)), then runs a **dry run**: Freefall plans steps on your real screen and shows where it would act, and clicks nothing. No key yet? Pick **Demo**, a scripted model that needs no key and no network.
+
+On Windows, run [Freefall.msi](https://github.com/xuong222/AI_Skydive/releases/latest/download/Freefall.msi). It installs the app and adds a **Freefall** shortcut to the Start menu and the desktop. Open that shortcut. The Code button on GitHub downloads the source, which still has to be built.
 
 Terminal only, no app:
 
@@ -373,7 +379,7 @@ Report vulnerabilities privately; see [SECURITY.md](SECURITY.md).
 
 **The app says it cannot find its brain.** Run `make app` in the Freefall folder (it records where the brain lives), then click Retry. `make doctor` explains anything else that is missing.
 
-**Windows or Linux?** Linux is not ready. On Windows the `freefall` command does a full-screen dry run, and `--live` types with the real pointer. `freefall-windows` is the client that captures one app, reads its UI Automation tree, and acts in the background without moving the pointer. `--mode drive --yes-drive` is the opt-in that moves the pointer; Esc twice stops it. `freefall-windows app` adds the tray, the disclosure, the confirmation bar, the companion mark and spoken replies. `clients/windows/packaging/make_msi.py` builds an MSI that puts `freefall-windows` and `freefall-brain` on your PATH.
+**Windows or Linux?** Linux is not ready. On Windows, download [Freefall.msi](https://github.com/xuong222/AI_Skydive/releases/latest/download/Freefall.msi), run it, and open the Freefall shortcut it places on the Start menu and the desktop. The `freefall` command does a full-screen dry run, and `--live` types with the real pointer. `freefall-windows` is the client that captures one app, reads its UI Automation tree, and acts in the background without moving the pointer. `--mode drive --yes-drive` is the opt-in that moves the pointer; Esc twice stops it. `freefall-windows app` adds the tray, the disclosure, the confirmation bar, the companion mark and spoken replies. `clients/windows/packaging/make_msi.py` builds that MSI and puts `freefall-windows` and `freefall-brain` on your PATH.
 
 ## Roadmap
 
