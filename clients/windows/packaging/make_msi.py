@@ -54,8 +54,6 @@ from pathlib import Path
 
 PRODUCT_CODE = "{A7E0B6C2-5F41-4C0E-9B3A-6D8E1F2A4C70}"
 PRODUCT_VERSION = "0.1.0"
-# Stable so an upgrade replaces the same shortcut component.
-SHORTCUT_COMPONENT = "{8F3C2A61-4B90-4D17-9E55-1C6A0B7D2E48}"
 # Extension modules in the repo's Windows venv are CPython 3.12.
 DEFAULT_PYTHON = "3.12"
 # Official Windows embeddable package used when no local 3.12 zip is present.
@@ -962,10 +960,11 @@ def add_launch_shortcuts(db, feature) -> None:
     """Start menu and desktop shortcuts that open the installed client.
 
     The shortcut target is the installed ``freefall-windows.exe`` (file key
-    from ``start_component(..., keyfile="freefall-windows.exe")``). A registry
-    value is the component key path, because the ``.lnk`` files are created
-    by Windows Installer and are not files in the cabinet.
+    from ``start_component(..., keyfile="freefall-windows.exe")``). The
+    shortcuts belong to that file's component, so installing the app creates
+    them and removing the app deletes them. No extra registry key is written.
     """
+    del feature  # the Client component is already in the App feature
     import msilib
 
     msilib.add_data(
@@ -978,62 +977,48 @@ def add_launch_shortcuts(db, feature) -> None:
     )
     msilib._directories.add("ProgramMenuFolder")
     msilib._directories.add("DesktopFolder")
-    flags = 4  # registry value is the key path
-    if msilib.AMD64:
-        flags |= 256
-    msilib.add_data(
-        db,
-        "Component",
-        [("Shortcuts", SHORTCUT_COMPONENT, "ProgramMenuFolder", flags, None, "ShortcutReg")],
-    )
-    msilib.add_data(db, "FeatureComponents", [(feature.id, "Shortcuts")])
-    # Root 2 is HKCU, matching the per-user LocalAppData install.
-    msilib.add_data(
-        db,
-        "Registry",
-        [("ShortcutReg", 2, r"Software\Freefall", "installed", "#1", "Shortcuts")],
-    )
     icon_id = None
     icon = launch_icon()
     if icon is not None:
         icon_id = "FreefallIcon"
         msilib.add_data(db, "Icon", [(icon_id, msilib.Binary(str(icon)))])
     link_name = "FREEFA~1.LNK|Freefall.lnk"
-    target = "[#freefall-windows.exe]"
+    # make_id turns freefall-windows.exe into freefall_windows.exe. A hyphen
+    # in [#filekey] does not resolve, and Windows Installer then skips the shortcut.
+    target = "[#freefall_windows.exe]"
+    row = lambda shortcut, directory: (
+        shortcut,
+        directory,
+        link_name,
+        "Client",
+        target,
+        None,
+        "Freefall",
+        None,
+        icon_id,
+        0,
+        1,
+        "Freefall",
+    )
     msilib.add_data(
         db,
         "Shortcut",
         [
-            (
-                "StartMenu",
-                "ProgramMenuFolder",
-                link_name,
-                "Shortcuts",
-                target,
-                None,
-                "Freefall",
-                None,
-                icon_id,
-                0,
-                1,
-                "Freefall",
-            ),
-            (
-                "Desktop",
-                "DesktopFolder",
-                link_name,
-                "Shortcuts",
-                target,
-                None,
-                "Freefall",
-                None,
-                icon_id,
-                0,
-                1,
-                "Freefall",
-            ),
+            row("StartMenu", "ProgramMenuFolder"),
+            row("Desktop", "DesktopFolder"),
         ],
     )
+    # msilib's Shortcut table stops at WkDir. Current Windows Installer
+    # selects four more columns and, when they are missing, creates nothing.
+    for name, kind in (
+        ("DisplayResourceDLL", "CHAR(255)"),
+        ("DisplayResourceId", "SHORT"),
+        ("DescriptionResourceDLL", "CHAR(255)"),
+        ("DescriptionResourceId", "SHORT"),
+    ):
+        view = db.OpenView(f"ALTER TABLE `Shortcut` ADD `{name}` {kind}")
+        view.Execute(None)
+        view.Close()
 
 
 def build_msi(stage: Path, output: Path) -> None:

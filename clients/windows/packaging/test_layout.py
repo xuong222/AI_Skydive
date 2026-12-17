@@ -682,17 +682,17 @@ class MsiTests(unittest.TestCase):
             shortcuts = sorted(
                 msi.msi_rows(
                     output,
-                    "SELECT Shortcut, Directory_, Name, Target, Icon_, WkDir FROM Shortcut",
+                    "SELECT Shortcut, Directory_, Name, Component_, Target, Icon_, WkDir FROM Shortcut",
                 )
             )
             icon = "FreefallIcon" if (ROOT / "freefall.ico").is_file() else None
             link = "FREEFA~1.LNK|Freefall.lnk"
-            target = "[#freefall-windows.exe]"
+            target = "[#freefall_windows.exe]"
             self.assertEqual(
                 shortcuts,
                 [
-                    ("Desktop", "DesktopFolder", link, target, icon, "Freefall"),
-                    ("StartMenu", "ProgramMenuFolder", link, target, icon, "Freefall"),
+                    ("Desktop", "DesktopFolder", link, "Client", target, icon, "Freefall"),
+                    ("StartMenu", "ProgramMenuFolder", link, "Client", target, icon, "Freefall"),
                 ],
             )
 
